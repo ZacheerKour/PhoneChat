@@ -14,3 +14,7 @@ Unzip into `World of Warcraft\_forever_\Interface\AddOns` so you have `AddOns\Ph
 ## Icons
 
 The app icons in `icons\` are drawn by `tools\make_icons.js` (run with Node).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

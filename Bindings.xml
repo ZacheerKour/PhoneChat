@@ -1,0 +1,3 @@
+<Bindings>
+	<Binding name="PHONECHAT_TOGGLE" header="PHONECHAT" category="ADDONS">PhoneChat_Toggle()</Binding>
+</Bindings>

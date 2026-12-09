@@ -137,16 +137,26 @@ end
 
 -- This client colours item links with named codes (|cnIQ2: = quality 2), which a plain FontString draws
 -- uncoloured until something redraws it; hex codes always show. Odd pipe runs only (|| is an escaped pipe).
+-- Poor and common links (grey, white) get the URL link tint, or they'd look like plain bubble text.
 -- Secret text can't be changed, so it comes back as it is.
+local LINK_TINT = "|cffa8d4ff"
 local function hexColors(s)
     local ok, out = pcall(string.gsub, s, "(|+)cn([^:|]*):", function(pipes, name)
         if #pipes % 2 == 0 then return end
         local q = tonumber(name:match("^IQ(%d+)$"))
+        if q and q <= 1 then return pipes:sub(2) .. LINK_TINT end
         local c
         if q then c = ITEM_QUALITY_COLORS and ITEM_QUALITY_COLORS[q] else c = _G[name] end
         if type(c) ~= "table" or type(c.r) ~= "number" then return end
         local function b(v) return math.floor(v * 255 + 0.5) end
         return pipes:sub(2) .. ("|cff%02x%02x%02x"):format(b(c.r), b(c.g), b(c.b))
+    end)
+    if not ok then return s end
+    -- Hex-coded white/grey links (older history, other formats) get the tint too.
+    ok, out = pcall(string.gsub, out, "(|+)c[fF][fF](%x%x%x%x%x%x)|H", function(pipes, hex)
+        if #pipes % 2 == 0 then return end
+        hex = hex:lower()
+        if hex == "ffffff" or hex == "9d9d9d" then return pipes:sub(2) .. LINK_TINT .. "|H" end
     end)
     return ok and out or s
 end

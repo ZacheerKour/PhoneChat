@@ -1,0 +1,6 @@
+package-as: PhoneChat
+
+# Players only need the addon itself; the icon script and README stay on GitHub.
+ignore:
+  - tools
+  - README.md

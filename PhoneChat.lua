@@ -481,7 +481,8 @@ local function keep(h, d)
     if #h > KEEP then table.remove(h, 1) end
 end
 
-local function addItem(app, d, skipSave)
+-- batch: the caller reflows once after adding many (a reflow per item is O(n^2) and trips "script ran too long").
+local function addItem(app, d, skipSave, batch)
     local list = app.list
     if list.hist and not skipSave then keep(list.hist, d) end
     local atBottom = list.sf:GetVerticalScroll() >= list.max - 8
@@ -489,6 +490,7 @@ local function addItem(app, d, skipSave)
     list.items[#list.items + 1] = it
     it.d = d
     layoutItem(it)
+    if batch then return end
     reflow(list)
     if atBottom or d.mine then scrollBottom(list) else
         list.newCount = (list.newCount or 0) + 1
@@ -730,8 +732,10 @@ end
 -- Puts saved items back as plain bubbles (no unread, no buzz), then a faint "Earlier" line.
 local function restore(t)
     local h = t.list.hist
-    for _, d in ipairs(h) do addItem(t, d, true) end
-    if #h > 0 then addItem(t, { note = true, mine = true, earlier = true, msg = "|cff6e6e73Earlier|r", time = "" }, true) end
+    for _, d in ipairs(h) do addItem(t, d, true, true) end
+    if #h > 0 then addItem(t, { note = true, mine = true, earlier = true, msg = "|cff6e6e73Earlier|r", time = "" }, true, true) end
+    reflow(t.list)
+    scrollBottom(t.list)
 end
 
 local function newApp(def)

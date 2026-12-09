@@ -135,6 +135,22 @@ local function plain(s)
     return (s)
 end
 
+-- This client colours item links with named codes (|cnIQ2: = quality 2), which a plain FontString draws
+-- uncoloured until something redraws it; hex codes always show. Odd pipe runs only (|| is an escaped pipe).
+-- Secret text can't be changed, so it comes back as it is.
+local function hexColors(s)
+    local ok, out = pcall(string.gsub, s, "(|+)cn([^:|]*):", function(pipes, name)
+        if #pipes % 2 == 0 then return end
+        local q = tonumber(name:match("^IQ(%d+)$"))
+        local c
+        if q then c = ITEM_QUALITY_COLORS and ITEM_QUALITY_COLORS[q] else c = _G[name] end
+        if type(c) ~= "table" or type(c.r) ~= "number" then return end
+        local function b(v) return math.floor(v * 255 + 0.5) end
+        return pipes:sub(2) .. ("|cff%02x%02x%02x"):format(b(c.r), b(c.g), b(c.b))
+    end)
+    return ok and out or s
+end
+
 -- words are lowercase; plain substring match.
 local function hasMention(msg, list)
     local low = msg:lower()
@@ -438,7 +454,7 @@ local function layoutItem(it)
     local fs = it.text
     fs:SetWidth(maxW)
     fs:SetJustifyH(note and "CENTER" or "LEFT")
-    fs:SetText(d.msg)
+    fs:SetText(hexColors(d.msg))
     local w, h = measure(fs, maxW)
     if note then w = maxW end
     fs:SetWidth(w)
@@ -571,7 +587,7 @@ function refreshConvs(app)
         r.t = t
         r:SetPoint("TOPLEFT", 0, -(i - 1) * CONV_ROW)
         r.name:SetText("|c" .. (s.hex or "ffd8d8d8") .. s.label .. "|r")
-        r.prev:SetText(s.preview or "")
+        r.prev:SetText(hexColors(s.preview or ""))
         r.time:SetText(s.t and date(date("%Y%j", s.t) == today and "%H:%M" or "%m/%d", s.t) or "")
         setBadge(r.badge, t.unread)
         r:Show()
@@ -792,7 +808,7 @@ local function showToast(app, d, t)
     toast.app = t or app
     toast.icon:Set(app)
     toast.title:SetText(app.key:upper())
-    toast.body:SetText(d.preview or d.msg)
+    toast.body:SetText(hexColors(d.preview or d.msg))
     toast:ClearAllPoints()
     local x = buzzBtn:GetCenter()
     if x and x > UIParent:GetWidth() / 2 then

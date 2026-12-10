@@ -2933,6 +2933,62 @@ local function buildPhone()
     bar:SetScript("OnMouseDown", function() input:SetFocus() end)
     pages.inputBar, pages.input = bar, input
 
+    -- "[par" in the box: a strip above it offers the quest-log quest that fits best; Tab or a click makes it a real link.
+    local sug = CreateFrame("Button", nil, pages.chat)
+    sug:SetHeight(24)
+    sug:SetPoint("BOTTOMLEFT", bar, "TOPLEFT", 4, 4)
+    sug:SetFrameLevel(pages.chat:GetFrameLevel() + 10)
+    roundRect(sug, 12):Color(0.11, 0.11, 0.12)
+    sug.text = text(sug, smallFont)
+    sug.text:SetPoint("CENTER")
+    sug:Hide()
+    -- Where the open "[" starts and what follows it, before the cursor; nil when there isn't one of 2+ characters.
+    local function partial()
+        local before = input:GetText():sub(1, input:GetCursorPosition())
+        local s = before:match("()%[[^%[%]]*$")
+        if s and #before - s >= 2 then return s, before:sub(s + 1) end
+    end
+    local function bestQuest(part)
+        local QL = C_QuestLog
+        if not (QL and QL.GetNumQuestLogEntries and QL.GetInfo) then return end
+        part = part:lower()
+        local best, rank
+        for i = 1, QL.GetNumQuestLogEntries() or 0 do
+            local info = QL.GetInfo(i)
+            local at = info and not info.isHeader and not info.isHidden and info.questID and info.title and info.title:lower():find(part, 1, true)
+            if at and (not rank or (at == 1 and rank > 1)) then best, rank = info, at == 1 and 1 or 2 end
+        end
+        return best
+    end
+    local function suggest()
+        local s, part = partial()
+        local q = s and bestQuest(part)
+        sug.quest = q
+        if not q then return sug:Hide() end
+        sug.text:SetText("Tab  [" .. q.title .. "]")
+        sug:SetWidth(math.min(SW - 16, sug.text:GetStringWidth() + 20))
+        sug:Show()
+    end
+    local function accept()
+        local q = sug.quest
+        local s = q and sug:IsShown() and partial()
+        if not s then return false end
+        local id = q.questID
+        local ok, link = pcall(function() return GetQuestLink and GetQuestLink(id) end)
+        if not (ok and link) then link = ("|cffffff00|Hquest:%d:%d|h[%s]|h|r"):format(id, q.level or 0, q.title) end
+        local txt, pos = input:GetText(), input:GetCursorPosition()
+        input:SetText(txt:sub(1, s - 1) .. link .. txt:sub(pos + 1))
+        input:SetCursorPosition(s - 1 + #link)
+        input:SetFocus()
+        sug:Hide()
+        return true
+    end
+    input:HookScript("OnTextChanged", suggest)
+    input:HookScript("OnCursorChanged", suggest)
+    input:HookScript("OnEditFocusLost", function() sug:Hide() end)
+    input:SetScript("OnTabPressed", accept) -- no suggestion showing: does nothing, as before
+    sug:SetScript("OnClick", accept)
+
     -- "N new" pill over the bottom of a scrolled-up list.
     local jump = CreateFrame("Button", nil, pages.chat)
     jump:SetSize(70, 22)
@@ -3029,6 +3085,7 @@ local startQuests = (function()
     local STAR = "|TInterface\\AddOns\\Polestar\\Media\\UI\\logo:13:13|t "
     local last -- questID -> { done = bool, n = { numFulfilled by objective } }; nil until the first scan
     local shown, pending, hid
+    local peek -- the page's "Show tracker" button: the trackers stay visible this session
     local hooked = {} -- tracker frames given the OnShow hook
     local watcher = CreateFrame("Frame")
 
@@ -3040,7 +3097,7 @@ local startQuests = (function()
     local function track()
         local app = apps.Quests
         if not app or InCombatLockdown() then return end -- PLAYER_REGEN_ENABLED tries again
-        local want = not cfg(app).hidden
+        local want = not cfg(app).hidden and not peek
         for _, f in ipairs({ ObjectiveTrackerFrame, DaylightUIQuestTracker }) do
             if f and f.Hide and not hooked[f] then
                 hooked[f] = true
@@ -3066,14 +3123,29 @@ local startQuests = (function()
         sf:SetScrollChild(body)
         local fs = body:CreateFontString(nil, "OVERLAY")
         fs:SetFontObject(log:GetFontObject())
-        fs:SetPoint("TOPLEFT")
+        fs:SetPoint("TOPLEFT", 0, -40)
         fs:SetWidth(log:GetWidth())
         fs:SetJustifyH("LEFT")
         fs:SetJustifyV("TOP")
         fs:SetSpacing(2)
+        local b = CreateFrame("Button", nil, body)
+        b:SetSize(LIST_W, 30)
+        b:SetPoint("TOPLEFT", 0, 0)
+        roundRect(b, 10):Color(0.11, 0.11, 0.12)
+        local bt = text(b, labelFont)
+        bt:SetPoint("CENTER")
+        bt:SetText("Show tracker")
+        b:SetScript("OnMouseDown", function() b:SetAlpha(0.6) end)
+        b:SetScript("OnMouseUp", function() b:SetAlpha(1) end)
+        b:SetScript("OnClick", function()
+            if InCombatLockdown() then return end -- the trackers can't be shown or hidden in combat
+            peek = not peek
+            bt:SetText(peek and "Hide tracker" or "Show tracker")
+            track()
+        end)
         sf:EnableMouseWheel(true)
         sf:SetScript("OnMouseWheel", function(self, d)
-            local max = math.max(0, fs:GetStringHeight() - self:GetHeight())
+            local max = math.max(0, fs:GetStringHeight() + 40 - self:GetHeight())
             self:SetVerticalScroll(math.min(max, math.max(0, self:GetVerticalScroll() - d * 40)))
         end)
         sf:Hide()
@@ -3189,7 +3261,7 @@ local startQuests = (function()
         if text ~= shown then
             shown = text
             app.view:SetText(text)
-            app.body:SetHeight(app.view:GetStringHeight() + 4)
+            app.body:SetHeight(app.view:GetStringHeight() + 44)
         end
 
         if done then alert(app, done, kit("IG_QUEST_LIST_COMPLETE", "READY_CHECK"))
@@ -3223,6 +3295,7 @@ end)()
 local startIntegrations = (function()
     local GREY, GOLD = "|cff8e8e93", "|cffffd200"
     local integ, ps, pending, hid, hooked
+    local peek -- the page's "Show Polestar window" button: the window stays visible this session
     local rows = {}
     local watcher = CreateFrame("Frame")
 
@@ -3260,13 +3333,14 @@ local startIntegrations = (function()
             hooked = true
             F:HookScript("OnShow", function(self) if hid and not InCombatLockdown() then self:Hide() end end)
         end
-        local want, was = not cfg(integ).hidden, hid
+        local want, was = not cfg(integ).hidden and not peek, hid
         hid = want
         if want then pcall(F.Hide, F)
         elseif was then
             pcall(function()
                 local GF = Polestar.UI.GuideFrame
-                if GF and GF.ApplyVisibility then GF.ApplyVisibility() elseif Polestar.Get("ui.shown") then F:Show() end
+                if peek then F:Show() -- asked for with the button, whatever its own setting says
+                elseif GF and GF.ApplyVisibility then GF.ApplyVisibility() elseif Polestar.Get("ui.shown") then F:Show() end
             end)
         end
     end
@@ -3313,7 +3387,7 @@ local startIntegrations = (function()
             lines[#lines + 1] = GREY .. (#lines == 0 and "Polestar is not loaded." or "(Polestar sent less than usual.)") .. "|r"
         end
         ps.view:SetText(table.concat(lines, "\n"))
-        ps.body:SetHeight(ps.view:GetStringHeight() + 48)
+        ps.body:SetHeight(ps.view:GetStringHeight() + 84)
     end
 
     local function soon()
@@ -3353,7 +3427,7 @@ local startIntegrations = (function()
         integ.retrack = track
         ps = { key = "Polestar", letter = "P", icon = integ.icon, color = integ.color, parent = integ, readonly = true, quests = true, unread = 0 }
         newList(ps)
-        buildView(ps, 40)
+        buildView(ps, 76)
 
         for i, def in ipairs({ { "Polestar", function() openApp(ps) end }, { "Questie" } }) do
             local b = CreateFrame("Button", nil, integ.body)
@@ -3400,6 +3474,20 @@ local startIntegrations = (function()
             b:SetScript("OnClick", guideCall(a[2]))
             press(b)
         end
+        local wb = CreateFrame("Button", nil, ps.body)
+        wb:SetSize(LIST_W, 30)
+        wb:SetPoint("TOPLEFT", 0, -36)
+        roundRect(wb, 10):Color(0.11, 0.11, 0.12)
+        local wt = text(wb, labelFont)
+        wt:SetPoint("CENTER")
+        wt:SetText("Show Polestar window")
+        wb:SetScript("OnClick", function()
+            if InCombatLockdown() then return end -- the window can't be shown or hidden in combat
+            peek = not peek
+            wt:SetText(peek and "Hide Polestar window" or "Show Polestar window")
+            track()
+        end)
+        press(wb)
         ps.frame:SetScript("OnShow", refreshPolestar)
 
         for _, ev in ipairs({ "QUEST_LOG_UPDATE", "QUEST_WATCH_UPDATE", "UNIT_QUEST_LOG_CHANGED", "QUEST_ACCEPTED", "QUEST_REMOVED", "QUEST_TURNED_IN", "PLAYER_REGEN_ENABLED" }) do

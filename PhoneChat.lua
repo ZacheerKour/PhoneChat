@@ -58,7 +58,7 @@ local ACCENTS = {
 -- Buzz sounds; only those this client has are offered.
 local SOUNDS = { { "Whisper", "TELL_MESSAGE" }, { "Ping", "MAP_PING" }, { "Invite", "IG_PLAYER_INVITE" },
     { "Ready check", "READY_CHECK" }, { "Raid warning", "RAID_WARNING" }, { "Click", "IG_MAINMENU_OPTION_CHECKBOX_ON" } }
-local DEFAULTS = { model = "modern", scale = 1, font = 13, wallpaper = 1, accent = 1, sound = 1, preview = 5, locked = false, alertName = true, keywords = "", slide = false }
+local DEFAULTS = { model = "modern", scale = 1, font = 13, wallpaper = 1, accent = 1, sound = 1, preview = 5, locked = false, alertName = true, keywords = "", hideWords = "", slide = false, wallPic = "none", wallClassColor = false }
 
 -- dock = position in the home screen dock; the rest go in the grid.
 -- icon = a white glyph in PhoneChat\icons (drawn by tools\make_icons.js) over the app's colour.
@@ -90,6 +90,18 @@ local ROUTE = {
     SAY = "Nearby", YELL = "Nearby", EMOTE = "Nearby", TEXT_EMOTE = "Nearby",
     CHANNEL = "channel",
 }
+-- Types an app's detail page can switch, in display order: { type, label, true = text-only event with no sender }.
+-- The first group is ROUTE's own; the second goes nowhere by default (the game's chat prints it, so Notifications gets it).
+local MSGTYPES = {
+    { "GUILD", "Guild" }, { "OFFICER", "Officer" }, { "GUILD_ACHIEVEMENT", "Guild achievements" },
+    { "PARTY", "Party" }, { "PARTY_LEADER", "Party leader" }, { "RAID", "Raid" }, { "RAID_LEADER", "Raid leader" },
+    { "RAID_WARNING", "Raid warning" }, { "INSTANCE_CHAT", "Instance" }, { "INSTANCE_CHAT_LEADER", "Instance leader" },
+    { "SAY", "Say" }, { "YELL", "Yell" }, { "EMOTE", "Emote" }, { "TEXT_EMOTE", "Text emotes" },
+    { "COMBAT_XP_GAIN", "Experience", true }, { "LOOT", "Loot", true }, { "MONEY", "Money", true },
+    { "SKILL", "Skill", true }, { "SYSTEM", "System", true }, { "COMBAT_FACTION_CHANGE", "Reputation", true },
+    { "ACHIEVEMENT", "Achievements", true },
+}
+for _, m in ipairs(MSGTYPES) do MSGTYPES[m[1]] = m end
 local TAG = {
     OFFICER = "Officer", PARTY_LEADER = "Leader", RAID = "Raid", RAID_LEADER = "Raid Leader",
     RAID_WARNING = "Raid Warning", INSTANCE_CHAT = "Instance", INSTANCE_CHAT_LEADER = "Instance Leader", YELL = "yells",
@@ -102,18 +114,29 @@ local SEND_AS = { OFFICER = "Officer", RAID = "Raid", RAID_WARNING = "Raid Warni
 local DB, HIST -- HIST = PhoneChatHistory (H is the phone height)
 local apps, order = {}, {}
 local page, current, lastBuzz, detailApp, dimTimer
-local words = {} -- lowercase mention words
+local words, hideList = {}, {} -- lowercase mention words; words that hide a message
 local sounds = {}
 local themed = {} -- callbacks re-run when the wallpaper or accent changes
 local detailSwitches = {}
 local phone, screen, pages, buzzBtn, shake, toast, MODEL, MODELS
-local showPopup, openApp, refreshConvs
+local showPopup, openApp, refreshConvs, playerMenu
+
+-- App key for a chat type: the saved override (false = nowhere) over ROUTE's default.
+local function routeOf(chatType)
+    local r = DB.routes[chatType]
+    if r == nil then return ROUTE[chatType] end
+    return r or nil
+end
 
 local function pack(...) return { n = select("#", ...), ... } end
 local function lerp(a, b, t) return { a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t } end
 local function shade(c, k) return { math.min(1, c[1] * k), math.min(1, c[2] * k), math.min(1, c[3] * k) } end
 local function accent() return (ACCENTS[DB.accent] or ACCENTS[1]).color end
-local function wallpaper() return WALLPAPERS[DB.wallpaper] or WALLPAPERS[1] end
+local function wallpaper()
+    local c = DB.wallClassColor and RAID_CLASS_COLORS and RAID_CLASS_COLORS[select(2, UnitClass("player"))]
+    if c then return { top = { c.r, c.g, c.b }, bottom = { c.r * 0.2, c.g * 0.2, c.b * 0.2 } } end
+    return WALLPAPERS[DB.wallpaper] or WALLPAPERS[1]
+end
 
 -- Pure helpers (no game API): safe to unit test outside the game.
 -- Wraps http://, https:// and www. words in a phonechaturl hyperlink. Words that already hold a |H link or |c colour are left alone.
@@ -193,6 +216,11 @@ local function rebuildWords()
     for w in (DB.keywords or ""):gmatch("[^,]+") do
         w = strtrim(w):lower()
         if #w > 1 then words[#words + 1] = w end
+    end
+    hideList = {}
+    for w in (DB.hideWords or ""):gmatch("[^,]+") do
+        w = strtrim(w):lower()
+        if #w > 1 then hideList[#hideList + 1] = w end
     end
 end
 
@@ -381,6 +409,9 @@ end
 local function onLink(_, link, txt, button)
     local url = link:match("^phonechaturl:(.+)")
     if url then return showPopup(url, false) end
+    -- The game's own player menu can fail to show here, so a right-clicked name opens ours.
+    local who, lineID = link:match("^player:([^:]+):?(%d*)")
+    if who and button == "RightButton" then return playerMenu(who, tonumber(lineID)) end
     SetItemRef(link, txt, button, DEFAULT_CHAT_FRAME)
 end
 local function onLinkEnter(self, link)
@@ -398,22 +429,23 @@ local function linky(f)
     f:SetScript("OnHyperlinkLeave", onLinkLeave)
 end
 
--- The "N new" pill shows for the open list while it is scrolled up.
+-- The jump pill shows for the open list when new messages came in while scrolled up ("N new"),
+-- or once it is scrolled more than a screen up from the bottom ("Latest").
 local function updateJump(list)
     local j = pages.jump
     if not (j and current and current.list == list) then return end
-    local n = list and list.newCount or 0
-    if n > 0 then j.text:SetText(n .. " new  v") end
-    j:SetShown(n > 0)
+    if not list then return j:Hide() end
+    local n = list.newCount or 0
+    local far = list.sf:GetVerticalScroll() < list.max - list.sf:GetHeight()
+    j.text:SetText(n > 0 and (n .. " new  v") or "Latest  v")
+    j:SetShown(n > 0 or far)
 end
 
 local function scrollBy(list, delta)
     local sf = list.sf
     sf:SetVerticalScroll(math.max(0, math.min(list.max, sf:GetVerticalScroll() - delta * 40)))
-    if sf:GetVerticalScroll() >= list.max - 8 then
-        list.newCount = 0
-        updateJump(list)
-    end
+    if sf:GetVerticalScroll() >= list.max - 8 then list.newCount = 0 end
+    updateJump(list)
 end
 
 local function scrollBottom(list)
@@ -512,7 +544,8 @@ local function addItem(app, d, skipSave, batch)
     local list = app.list
     if list.hist and not skipSave then keep(list.hist, d) end
     local atBottom = list.sf:GetVerticalScroll() >= list.max - 8
-    local it = #list.items >= MAX_ITEMS and table.remove(list.items, 1) or newItem(list)
+    local it = #list.items >= MAX_ITEMS and table.remove(list.items, 1) or (list.free and table.remove(list.free)) or newItem(list)
+    it:Show()
     list.items[#list.items + 1] = it
     it.d = d
     layoutItem(it)
@@ -529,6 +562,25 @@ local function relayout(app)
     for _, it in ipairs(app.list.items) do layoutItem(it) end
     reflow(app.list)
     scrollBottom(app.list)
+end
+
+-- Empties a chat: its bubbles (kept hidden for reuse), its saved history and a thread's preview line.
+local function clearChat(app)
+    if app.log then app.log:Clear() end
+    local list = app.list
+    if list then
+        list.free = list.free or {}
+        for _, it in ipairs(list.items) do
+            it:Hide()
+            list.free[#list.free + 1] = it
+        end
+        wipe(list.items)
+        if list.hist then wipe(list.hist) end
+        list.newCount = 0
+        reflow(list)
+        scrollBottom(list)
+    end
+    if app.saved then app.saved.preview = "" end
 end
 
 -- Messages: a scrolling list of conversation rows instead of one message list.
@@ -673,6 +725,7 @@ function openApp(app)
     app.frame:Show()
     pages.inputBar:SetShown(not app.readonly and not app.threads)
     pages.copy:SetShown(not app.threads)
+    pages.more:SetShown(app.conv and not app.saved.bn and app.saved.name ~= nil and true or false) -- game characters only, not Battle.net
     setTitle()
     if app.threads then refreshConvs(app) else relayout(app) end
     if not app.threads then app.unread = 0 end
@@ -684,6 +737,7 @@ local function openDetail(app)
     detailApp = app
     pages.detailTitle:SetText(app.key)
     for _, sw in ipairs(detailSwitches) do sw:Refresh() end
+    pages.detailTypes(app)
     showPage("detail")
 end
 
@@ -851,7 +905,7 @@ local function deliver(app, d, t)
         app.lines[#app.lines + 1] = d
         if #app.lines > 200 then table.remove(app.lines, 1) end
     else addItem(t, d) end
-    if d.mine or (phone:IsShown() and page == "chat" and current == t) then return end
+    if d.mine or d.quiet or (phone:IsShown() and page == "chat" and current == t) then return end
     t.unread = t.unread + 1
     if cfg(app).buzz or d.hl then buzz(app, d, t) end
     refreshBadges()
@@ -998,6 +1052,11 @@ local function linked(msg)
 end
 
 local function makeItem(chatType, msg, sender, lineID, guid, mine)
+    -- Text-only events: a centred note that never buzzes or counts as unread.
+    if MSGTYPES[chatType] and MSGTYPES[chatType][3] then
+        local s = linked(msg)
+        return { time = date("%H:%M"), note = true, quiet = true, msg = s, preview = s }
+    end
     local who = nameLink(chatType, sender, lineID, guid)
     local d = { time = date("%H:%M"), mine = mine }
     if chatType == "TEXT_EMOTE" then d.note, d.msg = true, linked(msg)
@@ -1024,6 +1083,7 @@ local function getThread(app, chatType, sender, bnID, guid)
             HIST.convs[id] = s
         end
         s.bn, s.name = bn and bnID or nil, sender
+        if not bn and guid and guid ~= "" and guid ~= UnitGUID("player") then s.guid = guid end -- for Report when the chat line is gone
         if chatType == "WHISPER" and not s.hex then
             local h = classHex(guid)
             if h ~= "ffd8d8d8" then s.hex = h end
@@ -1040,18 +1100,21 @@ local function onChat(event, ...)
     if not args then return end
     local msg, sender, _, _, _, _, _, chanNum, chanName, _, lineID, guid, bnID = unpack(args, 1, args.n)
     local chatType = event:sub(10)
-    local route = ROUTE[chatType]
-    local app = apps[route]
+    local route = routeOf(chatType)
+    local app = route and apps[route]
+    if not app and route ~= "channel" then return end -- switched off, or no such app
+    local okMine, mine = pcall(function() return chatType:find("INFORM$") ~= nil or guid == UnitGUID("player") end)
+    mine = okMine and mine
+    -- Hide-word filter: others' messages only, before any app (or conversation) sees them.
+    if not mine and #hideList > 0 and select(2, pcall(function() return hasMention(plain(msg), hideList) end)) == true then return end
     if route == "channel" then
         app = channelApp(chanName)
         app.channel = chanNum
     end
     local t = app.threads and getThread(app, chatType, sender, bnID, guid)
-    local okMine, mine = pcall(function() return chatType:find("INFORM$") ~= nil or guid == UnitGUID("player") end)
-    mine = okMine and mine
     local ok, d = pcall(makeItem, chatType, msg, sender, lineID, guid, mine)
     if not ok then d = { msg = msg, time = date("%H:%M"), mine = mine, preview = msg } end
-    if not mine and #words > 0 then
+    if not mine and not d.quiet and #words > 0 then
         local okM, hit = pcall(hasMention, msg, words)
         d.hl = okM and hit or nil
     end
@@ -1127,7 +1190,8 @@ local function retarget(text)
         app.channel = id
         return app, rest
     elseif t and t.chat then
-        local app = apps[ROUTE[t.chat]]
+        local app = apps[routeOf(t.chat) or ""]
+        if not app then return end -- that chat type is switched off
         app.sendAs = SEND_AS[t.chat] and t.chat or nil
         return app, rest
     elseif t and t.whisper then
@@ -1256,10 +1320,74 @@ end
 
 ---------------------------------------------------------------- theme
 
+-- Game picture over the gradient: on the home page under the tiles, and on the closed phone icon's screen.
+-- sz = { picture, 3D face, 3D body width, 3D body height, y offset }. No animations: they walk every region.
+local function wallPic(parent, sz)
+    local w = {}
+    w.tex = parent:CreateTexture(nil, "BACKGROUND", nil, 1)
+    w.tex:SetSize(sz[1], sz[1])
+    w.tex:SetPoint("CENTER", 0, sz[5])
+    w.face = parent:CreateTexture(nil, "BACKGROUND", nil, 1)
+    w.face:SetSize(sz[1], sz[1])
+    w.face:SetPoint("CENTER", 0, sz[5])
+    local m = parent:CreateMaskTexture()
+    m:SetTexture(MASK, "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+    m:SetAllPoints(w.face)
+    w.face:AddMaskTexture(m)
+    w.model = CreateFrame("PlayerModel", nil, parent)
+    w.model:SetFrameLevel(parent:GetFrameLevel()) -- tiles and the badge sit above it
+    w.model:SetPoint("CENTER", 0, sz[5])
+    -- A model given its unit while hidden can come up blank, so it is set again whenever it appears.
+    w.model:SetScript("OnShow", function(self)
+        pcall(self.SetUnit, self, "player")
+        if self.SetPortraitZoom then pcall(self.SetPortraitZoom, self, self.zoom or 0) end
+    end)
+    w.sz = sz
+    return w
+end
+
+local function showWallPic(w)
+    w.tex:Hide()
+    w.face:Hide()
+    w.model:Hide()
+    local pic, sz = DB.wallPic, w.sz
+    if pic == "class" then
+        local c = CLASS_ICON_TCOORDS and CLASS_ICON_TCOORDS[select(2, UnitClass("player"))]
+        if c then
+            w.tex:SetTexture("Interface\\TargetingFrame\\UI-Classes-Circles")
+            w.tex:SetTexCoord(unpack(c))
+            w.tex:Show()
+        end
+    elseif pic == "icon" and DB.wallIcon then
+        w.tex:SetTexture(DB.wallIcon)
+        w.tex:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        w.tex:Show()
+    elseif pic == "face2d" then
+        SetPortraitTexture(w.face, "player")
+        w.face:Show()
+    elseif pic == "face3d" or pic == "body3d" then
+        local face = pic == "face3d"
+        w.model:SetSize(face and sz[2] or sz[3], face and sz[2] or sz[4])
+        w.model.zoom = face and 1 or 0
+        w.model:Show()
+        pcall(w.model.SetUnit, w.model, "player")
+        if w.model.SetPortraitZoom then pcall(w.model.SetPortraitZoom, w.model, w.model.zoom) end
+    end
+end
+
+local function refreshWallPic()
+    if not (pages and pages.home and buzzBtn) then return end
+    pages.wall = pages.wall or wallPic(pages.home, { 140, 170, 220, 330, 10 })
+    buzzBtn.wall = buzzBtn.wall or wallPic(buzzBtn.screen, { 18, 22, 22, 44, 0 })
+    showWallPic(pages.wall)
+    showWallPic(buzzBtn.wall)
+end
+
 local function applyTheme()
     local wp = wallpaper()
     screen.rr:Gradient(wp.top, wp.bottom)
     idleScreen()
+    refreshWallPic()
     for _, f in ipairs(themed) do f() end
     for _, app in ipairs(order) do
         for _, t in pairs(app.threads or {}) do
@@ -2074,6 +2202,84 @@ local function buildToast()
     end)
 end
 
+-- Wallpaper icon picker: every macro icon, one reused page of buttons (the phone already has ~5700 regions).
+local function buildIconPicker()
+    local ip = pages.icons
+    header(ip, "Icon", "Settings", function() showPage("settings") end)
+    local COLS, ROWS, CELL, GAP = 6, 7, 34, 4
+    local PER = COLS * ROWS
+    local list, first = nil, 1
+    local function load()
+        list = {}
+        local function add(v)
+            if type(v) == "string" and not v:find("\\", 1, true) then v = "Interface\\Icons\\" .. v end
+            list[#list + 1] = v
+        end
+        if GetMacroIcons then
+            for _, fn in ipairs({ GetMacroIcons, GetMacroItemIcons }) do
+                local t = {}
+                pcall(fn, t)
+                for _, v in ipairs(t) do add(v) end
+            end
+        elseif GetNumMacroIcons and GetMacroIconInfo then
+            for i = 1, GetNumMacroIcons() do
+                local v = GetMacroIconInfo(i)
+                if v then add(v) end
+            end
+        end
+    end
+    local info = text(ip, smallFont)
+    info:SetPoint("TOP", 0, -(78 + ROWS * (CELL + GAP) + 16))
+    local btns = {}
+    local function fill()
+        if not list then load() end
+        for i = 1, PER do
+            local v = list[first + i - 1]
+            local b = btns[i]
+            b.file = v
+            if v then b.tex:SetTexture(v) end
+            b:SetShown(v ~= nil)
+        end
+        info:SetText(#list == 0 and "No icons" or (math.ceil(first / PER) .. " / " .. math.ceil(#list / PER)))
+    end
+    local function turn(d)
+        local n = first + d * PER
+        if n < 1 or n > #list then return end
+        first = n
+        fill()
+    end
+    for i = 1, PER do
+        local b = CreateFrame("Button", nil, ip)
+        b:SetSize(CELL, CELL)
+        b:SetPoint("TOPLEFT", (SW - (COLS * (CELL + GAP) - GAP)) / 2 + ((i - 1) % COLS) * (CELL + GAP),
+            -(78 + math.floor((i - 1) / COLS) * (CELL + GAP)))
+        b.tex = b:CreateTexture(nil, "ARTWORK")
+        b.tex:SetAllPoints()
+        b.tex:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        b:SetHighlightTexture("Interface\\Buttons\\ButtonHilight-Square")
+        b:SetScript("OnClick", function(self)
+            if not self.file then return end
+            DB.wallIcon, DB.wallPic = self.file, "icon"
+            refreshWallPic()
+            showPage("settings")
+        end)
+        btns[i] = b
+    end
+    for _, s in ipairs({ { "<", -1, -60 }, { ">", 1, 60 } }) do
+        local nb = CreateFrame("Button", nil, ip)
+        nb:SetSize(40, 24)
+        nb:SetPoint("TOP", s[3], -(78 + ROWS * (CELL + GAP) + 10))
+        local t = text(nb, labelFont)
+        t:SetPoint("CENTER")
+        t:SetText(s[1])
+        themed[#themed + 1] = function() t:SetTextColor(unpack(accent())) end
+        nb:SetScript("OnClick", function() turn(s[2]) end)
+    end
+    ip:EnableMouseWheel(true)
+    ip:SetScript("OnMouseWheel", function(_, d) turn(-d) end)
+    ip:SetScript("OnShow", fill)
+end
+
 local function buildSettings()
     local p = pages.settings
     header(p, "Settings", "Home", goHome)
@@ -2137,11 +2343,37 @@ local function buildSettings()
     slideNote:SetJustifyH("LEFT")
     slideNote:SetText("Warning: the slide freezes the game for about 80-100 ms each time the phone opens.")
     local _, swatchH = swatchSize(#WALLPAPERS)
-    local wall = section(content, display, "Wallpaper", swatchH)
+    local wallH = swatchH + ROW * 3
+    local wall = section(content, display, "Wallpaper", wallH)
     swatches(wall, WALLPAPERS, "wallpaper")
+    local WALL_PICS = { { "none", "None" }, { "class", "Class icon" }, { "face2d", "Face" }, { "face3d", "Face (3D)" },
+        { "body3d", "Body (3D)" }, { "icon", "Chosen icon" } }
+    local pr = row(wall, swatchH, "Picture", true)
+    local pv = valueText(pr)
+    local function showPic()
+        local name = "None"
+        for _, w in ipairs(WALL_PICS) do if w[1] == DB.wallPic then name = w[2] end end
+        pv:SetText(name .. "  >")
+    end
+    pr:SetScript("OnClick", function()
+        local n = 1
+        for i, w in ipairs(WALL_PICS) do if w[1] == DB.wallPic then n = i end end
+        DB.wallPic = WALL_PICS[n % #WALL_PICS + 1][1]
+        showPic()
+        refreshWallPic()
+    end)
+    local ir = row(wall, swatchH + ROW, "Choose icon", true)
+    valueText(ir):SetText(">")
+    ir:SetScript("OnClick", function() showPage("icons") end)
+    local cr = row(wall, swatchH + ROW * 2, "Class colour", true)
+    switch(cr, function() return DB.wallClassColor end, function(v)
+        DB.wallClassColor = v
+        applyTheme()
+    end):SetPoint("RIGHT", -12, 0)
+    buildIconPicker()
     local acc = section(content, wall, "Accent color", select(2, swatchSize(#ACCENTS)))
     swatches(acc, ACCENTS, "accent")
-    local alerts = section(content, acc, "Alerts", ROW * 4 + 56)
+    local alerts = section(content, acc, "Alerts", ROW * 5 + 56)
     local sr = row(alerts, 0, "Buzz sound")
     local sv = valueText(sr)
     local function showSound()
@@ -2180,6 +2412,25 @@ local function buildSettings()
     end)
     kb:SetScript("OnEnterPressed", kb.ClearFocus)
     kb:SetScript("OnEscapePressed", kb.ClearFocus)
+    -- Same box again for the words that hide a message.
+    local hr = row(alerts, ROW * 4 + 56, "Hide words", true)
+    local hb = CreateFrame("EditBox", nil, hr)
+    hb:SetSize(118, 24)
+    hb:SetPoint("RIGHT", -10, 0)
+    roundRect(hb, 8):Color(0.2, 0.2, 0.22)
+    hb:SetFontObject(smallFont)
+    hb:SetTextInsets(8, 8, 0, 0)
+    hb:SetAutoFocus(false)
+    hb:SetMaxLetters(120)
+    hb:SetText(DB.hideWords)
+    hb:SetScript("OnTextChanged", function(self, user)
+        if user then
+            DB.hideWords = self:GetText()
+            rebuildWords()
+        end
+    end)
+    hb:SetScript("OnEnterPressed", hb.ClearFocus)
+    hb:SetScript("OnEscapePressed", hb.ClearFocus)
 
     local others = section(content, alerts, "Other chat addons", ROW)
     local orow = row(others, 0, "Turn off")
@@ -2190,6 +2441,7 @@ local function buildSettings()
     -- The app list is rebuilt each time, since channel apps appear as you join channels.
     local appRows = {}
     p:SetScript("OnShow", function()
+        showPic()
         local n = 0
         for _, app in ipairs(order) do
             if not app.settings then
@@ -2211,7 +2463,7 @@ local function buildSettings()
         end
         for i = n + 1, #appRows do appRows[i]:Hide() end
         appsSec:SetHeight(math.max(n, 1) * ROW)
-        local total = 10 + 7 * 36 + ROW + n * ROW + displayH + swatchH + select(2, swatchSize(#ACCENTS)) + (ROW * 4 + 56) + ROW + 20
+        local total = 10 + 7 * 36 + ROW + n * ROW + displayH + wallH + select(2, swatchSize(#ACCENTS)) + (ROW * 5 + 56) + ROW + 20
         content:SetHeight(total)
         maxScroll = math.max(0, total - sf:GetHeight())
     end)
@@ -2220,9 +2472,21 @@ end
 local function buildDetail()
     local p = pages.detail
     pages.detailTitle = header(p, "", "Settings", function() showPage("settings") end)
-    local sec = CreateFrame("Frame", nil, p)
+    -- Scrolls, since the message-type list can be taller than the page (same wheel code as Settings).
+    local sf = CreateFrame("ScrollFrame", nil, p)
+    sf:SetPoint("TOPLEFT", 0, -70)
+    sf:SetSize(SW, SH - 92)
+    local content = CreateFrame("Frame", nil, sf)
+    content:SetSize(SW, 1)
+    sf:SetScrollChild(content)
+    local maxScroll = 0
+    sf:EnableMouseWheel(true)
+    sf:SetScript("OnMouseWheel", function(self, d)
+        self:SetVerticalScroll(math.max(0, math.min(maxScroll, self:GetVerticalScroll() - d * 40)))
+    end)
+    local sec = CreateFrame("Frame", nil, content)
     sec:SetSize(SW - 24, ROW * 3)
-    sec:SetPoint("TOPLEFT", 12, -84)
+    sec:SetPoint("TOPLEFT", 12, -14)
     roundRect(sec, 12):Color(0.11, 0.11, 0.12)
     local defs = { { "Buzz and preview", "buzz" }, { "Sound", "sound" }, { "Show on Home Screen", "hidden", true } }
     for i, def in ipairs(defs) do
@@ -2242,12 +2506,53 @@ local function buildDetail()
         sw:SetPoint("RIGHT", -12, 0)
         detailSwitches[i] = sw
     end
-    local note = text(p, smallFont)
+    -- Message types: a switch per type; one type goes to one app, so switching it on here takes it from the app that had it.
+    local tsec = section(content, sec, "Message types", ROW)
+    local tnote = text(tsec, labelFont)
+    tnote:SetTextColor(0.56, 0.56, 0.58)
+    tnote:SetPoint("LEFT", 14, 0)
+    local note = text(content, smallFont)
     note:SetTextColor(0.56, 0.56, 0.58)
-    note:SetPoint("TOPLEFT", sec, "BOTTOMLEFT", 8, -8)
+    note:SetPoint("TOPLEFT", tsec, "BOTTOMLEFT", 8, -8)
     note:SetWidth(SW - 40)
     note:SetJustifyH("LEFT")
     note:SetText("Buzz shakes the phone icon, counts on its badge and shows a preview. Sound plays the buzz sound chosen in Settings.")
+    local typeRows = {}
+    pages.detailTypes = function(app)
+        local list = {}
+        if not (app.readonly or app.threads) then
+            for _, m in ipairs(MSGTYPES) do
+                if m[3] or ROUTE[m[1]] == app.key then list[#list + 1] = m end
+            end
+        end
+        for i, m in ipairs(list) do
+            local r = typeRows[i]
+            if not r then
+                r = row(tsec, (i - 1) * ROW, "", i > 1)
+                r.sw = switch(r, function()
+                    return detailApp and r.type and routeOf(r.type) == detailApp.key or false
+                end, function(v)
+                    if v then DB.routes[r.type] = detailApp.key
+                    else DB.routes[r.type] = ROUTE[r.type] and false or nil end -- a built-in off is "nowhere"; a new one falls back to Notifications
+                    for _, o in ipairs(typeRows) do o.sw:Refresh() end
+                end)
+                r.sw:SetPoint("RIGHT", -12, 0)
+                typeRows[i] = r
+            end
+            r.type = m[1]
+            r.label:SetText(m[2])
+            r.sw:Refresh()
+            r:Show()
+        end
+        for i = #list + 1, #typeRows do typeRows[i]:Hide() end
+        -- No switches: say where the app's messages come from instead.
+        tnote:SetText(#list == 0 and (app.threads and "Whispers always go here." or "Anything not sent to an app goes here.") or "")
+        local h = math.max(#list, 1) * ROW
+        tsec:SetHeight(h)
+        content:SetHeight(14 + ROW * 3 + 36 + h + 70)
+        maxScroll = math.max(0, content:GetHeight() - sf:GetHeight())
+        sf:SetVerticalScroll(0)
+    end
 end
 
 local function buildPhone()
@@ -2287,7 +2592,7 @@ local function buildPhone()
     end)
 
     pages = { all = {} }
-    for _, name in ipairs({ "home", "chat", "settings", "detail", "themes" }) do
+    for _, name in ipairs({ "home", "chat", "settings", "detail", "themes", "icons" }) do
         local p = CreateFrame("Frame", nil, screen)
         p:SetAllPoints()
         p:Hide()
@@ -2337,7 +2642,7 @@ local function buildPhone()
         if current and current.conv then openApp(current.parent) else goHome() end
     end)
     local cp = CreateFrame("Button", nil, pages.chat)
-    cp:SetSize(50, 24)
+    cp:SetSize(34, 24)
     cp:SetPoint("TOPRIGHT", -14, -38)
     local cpt = text(cp, labelFont)
     cpt:SetPoint("RIGHT")
@@ -2345,6 +2650,105 @@ local function buildPhone()
     themed[#themed + 1] = function() cpt:SetTextColor(unpack(accent())) end
     cp:SetScript("OnClick", function() if current then showPopup(chatText(current), true) end end)
     pages.copy = cp
+    -- "...": Report Spam and Ignore for a whisper conversation's person.
+    local more = CreateFrame("Button", nil, pages.chat)
+    more:SetSize(28, 24)
+    more:SetPoint("TOPRIGHT", -52, -38)
+    local mt = text(more, labelFont)
+    mt:SetPoint("RIGHT")
+    mt:SetText("...")
+    themed[#themed + 1] = function() mt:SetTextColor(unpack(accent())) end
+    more:SetScript("OnClick", function()
+        local t = current
+        local name = t and t.conv and t.saved.name
+        if not name then return end
+        -- The newest received message's player link carries its lineID, which a chat report needs.
+        local lineID
+        local items = t.list.items
+        for i = #items, 1, -1 do
+            local d = items[i].d
+            if d and not d.mine and d.who then
+                lineID = tonumber(d.who:match("|Hplayer:[^:|]+:(%d+)"))
+                if lineID then break end
+            end
+        end
+        playerMenu(name, lineID, t.saved.guid)
+    end)
+    pages.more = more
+    -- Our own menu: the game's player dropdown does not reliably show on this client.
+    local menu = CreateFrame("Frame", nil, UIParent)
+    menu:SetFrameStrata("FULLSCREEN_DIALOG")
+    menu:SetSize(150, 84)
+    menu:EnableMouse(true)
+    menu:Hide()
+    roundRect(menu, 10):Color(0.13, 0.13, 0.15, 0.98)
+    local mtitle = text(menu, labelFont)
+    mtitle:SetPoint("TOPLEFT", 12, -10)
+    mtitle:SetPoint("RIGHT", -12, 0)
+    mtitle:SetJustifyH("LEFT")
+    mtitle:SetTextColor(0.6, 0.6, 0.63)
+    local function menuRow(y)
+        local b = CreateFrame("Button", nil, menu)
+        b:SetPoint("TOPLEFT", 6, y)
+        b:SetPoint("RIGHT", -6, 0)
+        b:SetHeight(24)
+        b.t = text(b, labelFont)
+        b.t:SetPoint("LEFT", 6, 0)
+        local hl = b:CreateTexture(nil, "HIGHLIGHT")
+        hl:SetAllPoints()
+        hl:SetColorTexture(1, 1, 1, 0.08)
+        return b
+    end
+    local rep, ign = menuRow(-30), menuRow(-54)
+    pcall(menu.RegisterEvent, menu, "GLOBAL_MOUSE_DOWN")
+    menu:SetScript("OnEvent", function(self) if self:IsShown() and not self:IsMouseOver() then self:Hide() end end)
+    phone:HookScript("OnHide", function() menu:Hide() end)
+    -- What the game's menu reports for a name in chat: the chat line while the client still has it
+    -- ("Report Chat"), else the character ("Report Player"). nil when nothing can be reported.
+    local function reportable(lineID, guid)
+        local PL, R, CI = PlayerLocation, C_ReportSystem, C_ChatInfo
+        if not (PL and R and R.CanReportPlayer and ReportInfo and ReportFrame and Enum and Enum.ReportType) then return end
+        local ok, loc, kind
+        if lineID and lineID > 0 and CI and CI.IsValidChatLine and CI.IsValidChatLine(lineID) then
+            ok, loc = pcall(PL.CreateFromChatLineID, PL, lineID)
+            kind = "Chat"
+        end
+        if not (ok and loc) and guid then
+            ok, loc = pcall(PL.CreateFromGUID, PL, guid)
+            kind = "Friend"
+        end
+        if not (ok and loc and Enum.ReportType[kind]) then return end
+        local okC, can = pcall(R.CanReportPlayer, loc)
+        if okC and can then return kind, loc end
+    end
+    function playerMenu(name, lineID, guid)
+        local kind, loc = reportable(lineID, guid)
+        local FL = C_FriendList
+        local ignored = FL and FL.IsIgnored and FL.IsIgnored(name)
+        mtitle:SetText(Ambiguate(name, "short"))
+        rep.t:SetText(kind and "Report Spam" or "Report Spam (no longer possible)")
+        rep.t:SetTextColor(unpack(kind and { 1, 1, 1 } or { 0.45, 0.45, 0.48 }))
+        rep:SetEnabled(kind ~= nil)
+        rep:SetScript("OnClick", function()
+            menu:Hide()
+            local info = ReportInfo:CreateReportInfoFromType(Enum.ReportType[kind])
+            if info then ReportFrame:InitiateReport(info, name, loc, false) end
+        end)
+        ign.t:SetText(ignored and "Unignore" or "Ignore")
+        ign.t:SetTextColor(1, 1, 1)
+        ign:SetScript("OnClick", function()
+            menu:Hide()
+            if not FL then return end
+            if ignored then FL.DelIgnore(name) else FL.AddIgnore(name) end
+        end)
+        menu:SetWidth(math.max(150, rep.t:GetStringWidth() + 36))
+        menu:ClearAllPoints()
+        local x, y = GetCursorPosition()
+        local sc = UIParent:GetEffectiveScale()
+        menu:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", x / sc - 4, y / sc + 4) -- cursor just inside, so the opening click can't close it
+        menu:SetClampedToScreen(true)
+        menu:Show()
+    end
     local bar = CreateFrame("Frame", nil, pages.chat)
     bar:SetPoint("BOTTOMLEFT", 10, 22)
     bar:SetPoint("BOTTOMRIGHT", -10, 22)
@@ -2455,7 +2859,30 @@ local function buildPhone()
     pop:SetScript("OnClick", function() pop:Hide() end)
     pop:SetScript("OnHide", function() eb:ClearFocus() end)
     pages.pop = pop
+    -- Clear chat, on the chat's Copy panel only; a second tap confirms.
+    local clr = CreateFrame("Button", nil, panel)
+    clr:SetSize(90, 20)
+    clr:SetPoint("BOTTOMRIGHT", -12, 5)
+    local clrt = text(clr, smallFont)
+    clrt:SetPoint("RIGHT")
+    clrt:SetTextColor(1, 0.27, 0.23)
+    clr:SetScript("OnClick", function(self)
+        if not self.armed then
+            self.armed = true
+            tip:Hide()
+            return clrt:SetText("Tap again to clear")
+        end
+        if current then clearChat(current) end
+        pop:Hide()
+    end)
     function showPopup(txt, big)
+        clr.armed = nil
+        clrt:SetText("Clear chat")
+        clr:SetShown(big and current ~= nil)
+        tip:ClearAllPoints()
+        if big then tip:SetPoint("BOTTOMLEFT", 12, 9) else tip:SetPoint("BOTTOM", 0, 9) end
+        tip:SetText(big and "Ctrl+C to copy" or "Ctrl+C to copy, Esc to close")
+        tip:Show()
         panel:SetSize(SW - 24, big and SH - 140 or 96)
         eb:SetText(txt)
         pop:Show()
@@ -2475,12 +2902,18 @@ end
 local events = CreateFrame("Frame")
 events:RegisterEvent("PLAYER_LOGIN")
 events:SetScript("OnEvent", function(self, event, ...)
+    if event == "PLAYER_ENTERING_WORLD" then return refreshWallPic() end
+    if event == "UNIT_PORTRAIT_UPDATE" or event == "UNIT_MODEL_CHANGED" then
+        if (...) == "player" then refreshWallPic() end
+        return
+    end
     if event ~= "PLAYER_LOGIN" then return onChat(event, ...) end
 
     PhoneChatDB = PhoneChatDB or {}
     DB = PhoneChatDB
     for k, v in pairs(DEFAULTS) do if DB[k] == nil then DB[k] = v end end
     DB.apps = DB.apps or {}
+    DB.routes = DB.routes or {}
     MODEL = MODELS[1]
     for _, m in ipairs(MODELS) do if m.key == DB.model then MODEL = m end end
     W, H, SW, SH, SR = MODEL.w, MODEL.h, MODEL.sw, MODEL.sh, MODEL.sr or 32
@@ -2536,12 +2969,18 @@ events:SetScript("OnEvent", function(self, event, ...)
     showPage("home")
 
     for chatType in pairs(ROUTE) do pcall(self.RegisterEvent, self, "CHAT_MSG_" .. chatType) end
+    for _, m in ipairs(MSGTYPES) do pcall(self.RegisterEvent, self, "CHAT_MSG_" .. m[1]) end
+    pcall(self.RegisterEvent, self, "PLAYER_ENTERING_WORLD")
+    for _, ev in ipairs({ "UNIT_PORTRAIT_UPDATE", "UNIT_MODEL_CHANGED" }) do
+        if not pcall(self.RegisterUnitEvent, self, ev, "player") then pcall(self.RegisterEvent, self, ev) end
+    end
 
     -- Everything the main chat window prints that has no app (system, loot, addon output)
     -- goes to Notifications. This client's AddMessage is (text, r, g, b, id, accessID,
     -- typeID, event, eventArgs); the chat type id doesn't match ChatTypeInfo here, the event does.
     hooksecurefunc(DEFAULT_CHAT_FRAME, "AddMessage", function(_, msg, r, g, b, _, _, _, ev)
-        if type(ev) == "string" and ROUTE[ev:sub(10)] then return end
+        -- Built-in types stay out of Notifications even when switched off; the new ones only once an app has them.
+        if type(ev) == "string" and (ROUTE[ev:sub(10)] or DB.routes[ev:sub(10)]) then return end
         deliver(apps.Notifications, { msg = msg, r = r, g = g, b = b, preview = msg, note = true, time = date("%H:%M") })
     end)
 

@@ -58,7 +58,7 @@ local ACCENTS = {
 -- Buzz sounds; only those this client has are offered.
 local SOUNDS = { { "Whisper", "TELL_MESSAGE" }, { "Ping", "MAP_PING" }, { "Invite", "IG_PLAYER_INVITE" },
     { "Ready check", "READY_CHECK" }, { "Raid warning", "RAID_WARNING" }, { "Click", "IG_MAINMENU_OPTION_CHECKBOX_ON" } }
-local DEFAULTS = { model = "modern", scale = 1, font = 13, wallpaper = 1, accent = 1, sound = 1, preview = 5, locked = false, alertName = true, keywords = "" }
+local DEFAULTS = { model = "modern", scale = 1, font = 13, wallpaper = 1, accent = 1, sound = 1, preview = 5, locked = false, alertName = true, keywords = "", slide = false }
 
 -- dock = position in the home screen dock; the rest go in the grid.
 -- icon = a white glyph in PhoneChat\icons (drawn by tools\make_icons.js) over the app's colour.
@@ -2123,10 +2123,19 @@ local function buildSettings()
         end)
     end
     local appsSec = section(content, phoneSec, "Apps", ROW)
-    local display = section(content, appsSec, "Display", 112)
+    local displayH = 112 + ROW + 30
+    local display = section(content, appsSec, "Display", displayH)
     slider(display, 0, "Phone size", 0.7, 1.4, 0.05, "scale",
         function(v) return math.floor(v * 100 + 0.5) .. "%" end, applyScale, true)
     slider(display, 56, "Text size", 10, 18, 1, "font", function(v) return v end, applyFont)
+    local slr = row(display, 112, "Slide in when opened", true)
+    switch(slr, function() return DB.slide end, function(v) DB.slide = v end):SetPoint("RIGHT", -12, 0)
+    local slideNote = text(display, smallFont)
+    slideNote:SetTextColor(0.56, 0.56, 0.58)
+    slideNote:SetPoint("TOPLEFT", 14, -(112 + ROW))
+    slideNote:SetWidth(SW - 52)
+    slideNote:SetJustifyH("LEFT")
+    slideNote:SetText("Warning: the slide freezes the game for about 80-100 ms each time the phone opens.")
     local _, swatchH = swatchSize(#WALLPAPERS)
     local wall = section(content, display, "Wallpaper", swatchH)
     swatches(wall, WALLPAPERS, "wallpaper")
@@ -2202,7 +2211,7 @@ local function buildSettings()
         end
         for i = n + 1, #appRows do appRows[i]:Hide() end
         appsSec:SetHeight(math.max(n, 1) * ROW)
-        local total = 10 + 7 * 36 + ROW + n * ROW + 112 + swatchH + select(2, swatchSize(#ACCENTS)) + (ROW * 4 + 56) + ROW + 20
+        local total = 10 + 7 * 36 + ROW + n * ROW + displayH + swatchH + select(2, swatchSize(#ACCENTS)) + (ROW * 4 + 56) + ROW + 20
         content:SetHeight(total)
         maxScroll = math.max(0, total - sf:GetHeight())
     end)
@@ -2255,29 +2264,20 @@ local function buildPhone()
     local homeKey
     screen, homeKey = MODEL.draw(phone)
 
-    -- Slide up and fade in.
+    -- Optional slide-up (Settings > Display), off by default: playing an animation on the phone walks all
+    -- ~5700 regions, measured ~90 ms per open (a fade on top made it ~350 ms, so there is none).
     local open = phone:CreateAnimationGroup()
     local down = open:CreateAnimation("Translation")
     down:SetOffset(0, -40)
     down:SetDuration(0.001)
     down:SetOrder(1)
-    local hidden = open:CreateAnimation("Alpha")
-    hidden:SetFromAlpha(0)
-    hidden:SetToAlpha(0)
-    hidden:SetDuration(0.001)
-    hidden:SetOrder(1)
     local up = open:CreateAnimation("Translation")
     up:SetOffset(0, 40)
     up:SetDuration(0.2)
     up:SetSmoothing("OUT")
     up:SetOrder(2)
-    local fadeIn = open:CreateAnimation("Alpha")
-    fadeIn:SetFromAlpha(0)
-    fadeIn:SetToAlpha(1)
-    fadeIn:SetDuration(0.2)
-    fadeIn:SetOrder(2)
     phone:SetScript("OnShow", function()
-        open:Play()
+        if DB.slide then open:Play() end
         updateStatus()
     end)
     phone:SetScript("OnHide", function()

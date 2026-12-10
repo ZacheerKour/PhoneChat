@@ -58,7 +58,7 @@ local ACCENTS = {
 -- Buzz sounds; only those this client has are offered.
 local SOUNDS = { { "Whisper", "TELL_MESSAGE" }, { "Ping", "MAP_PING" }, { "Invite", "IG_PLAYER_INVITE" },
     { "Ready check", "READY_CHECK" }, { "Raid warning", "RAID_WARNING" }, { "Click", "IG_MAINMENU_OPTION_CHECKBOX_ON" } }
-local DEFAULTS = { model = "modern", scale = 1, font = 13, wallpaper = 1, accent = 1, sound = 1, preview = 5, locked = false, alertName = true, keywords = "", hideWords = "", slide = false, wallPic = "none", wallClassColor = false }
+local DEFAULTS = { model = "modern", scale = 1, font = 13, wallpaper = 1, accent = 1, sound = 1, preview = 5, locked = false, alertName = true, keywords = "", hideWords = "", spamFilter = true, slide = false, wallPic = "none", wallClassColor = false }
 
 -- dock = position in the home screen dock; the rest go in the grid.
 -- icon = a white glyph in PhoneChat\icons (drawn by tools\make_icons.js) over the app's colour.
@@ -90,8 +90,9 @@ local ROUTE = {
     SAY = "Nearby", YELL = "Nearby", EMOTE = "Nearby", TEXT_EMOTE = "Nearby",
     CHANNEL = "channel",
 }
--- Types an app's detail page can switch, in display order: { type, label, true = text-only event with no sender }.
--- The first group is ROUTE's own; the second goes nowhere by default (the game's chat prints it, so Notifications gets it).
+-- Types every app's detail page can switch, in display order: { type, label, true = text-only event with no sender }.
+-- Like the game's chat tabs, a type can be on in several apps, and on in none it shows nowhere. By default the
+-- first group is on in its ROUTE app and the second in Notifications.
 local MSGTYPES = {
     { "GUILD", "Guild" }, { "OFFICER", "Officer" }, { "GUILD_ACHIEVEMENT", "Guild achievements" },
     { "PARTY", "Party" }, { "PARTY_LEADER", "Party leader" }, { "RAID", "Raid" }, { "RAID_LEADER", "Raid leader" },
@@ -121,11 +122,11 @@ local detailSwitches = {}
 local phone, screen, pages, buzzBtn, shake, toast, MODEL, MODELS
 local showPopup, openApp, refreshConvs, playerMenu
 
--- App key for a chat type: the saved override (false = nowhere) over ROUTE's default.
-local function routeOf(chatType)
-    local r = DB.routes[chatType]
-    if r == nil then return ROUTE[chatType] end
-    return r or nil
+-- Is a MSGTYPES type switched on in this app? DB.on[type][appKey] over the default app.
+local function isOn(chatType, key)
+    local v = DB.on[chatType] and DB.on[chatType][key]
+    if v ~= nil then return v end
+    return key == (ROUTE[chatType] or "Notifications")
 end
 
 local function pack(...) return { n = select("#", ...), ... } end
@@ -189,6 +190,51 @@ local function hasMention(msg, list)
     local low = msg:lower()
     for _, w in ipairs(list) do if low:find(w, 1, true) then return true end end
     return false
+end
+
+-- Gold-seller filter, BadBoy-style: lookalike letters and digits are mapped back ("G0ld", "C0M",
+-- Cyrillic "о"), then a site (3) plus gold (2) or payment words (1 each) must reach 5 points,
+-- so "selling gold ore" or "see wowhead.com" alone never trip it.
+local isSpam -- in a block: the file is at Lua's 200-local limit
+do
+    local LOOKALIKE = { ["0"] = "o", ["1"] = "l", ["3"] = "e", ["4"] = "a", ["5"] = "s", ["7"] = "t", ["@"] = "a",
+        ["а"] = "a", ["в"] = "b", ["е"] = "e", ["к"] = "k", ["м"] = "m", ["н"] = "h", ["о"] = "o", ["р"] = "p",
+        ["с"] = "c", ["т"] = "t", ["у"] = "y", ["х"] = "x", ["і"] = "i", ["ѕ"] = "s", ["А"] = "a", ["В"] = "b",
+        ["Е"] = "e", ["К"] = "k", ["М"] = "m", ["Н"] = "h", ["О"] = "o", ["Р"] = "p", ["С"] = "c", ["Т"] = "t", ["Х"] = "x" }
+    local SITE = { "www", "[%.,<%(%[{]com%f[%A]", "dotcom", "%(dot%)" }
+    local PAY = { "%f[%a]usd%f[%A]", "%f[%a]paypal", "%f[%a]deliver", "%f[%a]discount", "%f[%a]coupon", "%f[%a]website",
+        "%f[%a]powerlevel", "%f[%a]cheapest" }
+    local function spamScore(msg)
+        local low = plain(msg):lower()
+        local money = (low:find("%$") or low:find("€")) and 1 or 0 -- before "$" is lost below
+        local t = low:gsub("[\208\209][\128-\191]", LOOKALIKE):gsub("[013457@]", LOOKALIKE)
+        local packed = t:gsub("%s+", "") -- "w w w . x . c o m"
+        local score = money
+        for _, pat in ipairs(SITE) do if t:find(pat) or packed:find(pat) then score = score + 3 break end end
+        if t:find("%f[%a]go[li]d") then score = score + 2 end
+        for _, pat in ipairs(PAY) do if t:find(pat) then score = score + 1 end end
+        return score
+    end
+    local recent = {} -- sender .. message -> time, to drop the same public message repeated within a minute
+    function isSpam(chatType, msg, sender, guid)
+        if not DB.spamFilter then return false end
+        if chatType ~= "WHISPER" and chatType ~= "CHANNEL" and chatType ~= "SAY" and chatType ~= "YELL" and chatType ~= "EMOTE" then return false end
+        if guid and ((C_FriendList and C_FriendList.IsFriend and C_FriendList.IsFriend(guid)) or (IsGuildMember and IsGuildMember(guid))) then return false end
+        if spamScore(msg) >= 5 then
+            DB.spamLog = DB.spamLog or {}
+            table.insert(DB.spamLog, 1, date("%a %H:%M") .. "  " .. Ambiguate(sender, "short") .. ": " .. plain(msg))
+            DB.spamLog[31] = nil
+            return true
+        end
+        if chatType == "WHISPER" then return false end
+        local key, now = sender .. "\0" .. msg, GetTime()
+        local seen = recent[key]
+        recent[key] = now
+        if math.random(50) == 1 then -- now and then, forget old repeats
+            for k, t in pairs(recent) do if now - t > 60 then recent[k] = nil end end
+        end
+        return seen ~= nil and now - seen < 60
+    end
 end
 
 local function lineOf(d)
@@ -1055,7 +1101,8 @@ local function makeItem(chatType, msg, sender, lineID, guid, mine)
     -- Text-only events: a centred note that never buzzes or counts as unread.
     if MSGTYPES[chatType] and MSGTYPES[chatType][3] then
         local s = linked(msg)
-        return { time = date("%H:%M"), note = true, quiet = true, msg = s, preview = s }
+        local c = ChatTypeInfo and ChatTypeInfo[chatType] -- Notifications' log prints it in the game's colour
+        return { time = date("%H:%M"), note = true, quiet = true, msg = s, preview = s, r = c and c.r, g = c and c.g, b = c and c.b }
     end
     local who = nameLink(chatType, sender, lineID, guid)
     local d = { time = date("%H:%M"), mine = mine }
@@ -1100,31 +1147,43 @@ local function onChat(event, ...)
     if not args then return end
     local msg, sender, _, _, _, _, _, chanNum, chanName, _, lineID, guid, bnID = unpack(args, 1, args.n)
     local chatType = event:sub(10)
-    local route = routeOf(chatType)
-    local app = route and apps[route]
-    if not app and route ~= "channel" then return end -- switched off, or no such app
+    local route = ROUTE[chatType]
+    local targets = { apps[route or ""] }
+    if MSGTYPES[chatType] then
+        targets = {}
+        for _, a in ipairs(order) do if not a.threads and isOn(chatType, a.key) then targets[#targets + 1] = a end end
+    end
+    if #targets == 0 and route ~= "channel" then return end -- switched off everywhere, or no such app
     local okMine, mine = pcall(function() return chatType:find("INFORM$") ~= nil or guid == UnitGUID("player") end)
     mine = okMine and mine
     -- Hide-word filter: others' messages only, before any app (or conversation) sees them.
     if not mine and #hideList > 0 and select(2, pcall(function() return hasMention(plain(msg), hideList) end)) == true then return end
+    if not mine and select(2, pcall(isSpam, chatType, msg, sender, guid)) == true then return end
     if route == "channel" then
-        app = channelApp(chanName)
-        app.channel = chanNum
+        targets[1] = channelApp(chanName)
+        targets[1].channel = chanNum
     end
-    local t = app.threads and getThread(app, chatType, sender, bnID, guid)
-    local ok, d = pcall(makeItem, chatType, msg, sender, lineID, guid, mine)
-    if not ok then d = { msg = msg, time = date("%H:%M"), mine = mine, preview = msg } end
-    if not mine and not d.quiet and #words > 0 then
-        local okM, hit = pcall(hasMention, msg, words)
-        d.hl = okM and hit or nil
+    for _, app in ipairs(targets) do -- each app gets its own item: deliver marks it read, unread, mentioned
+        local t = app.threads and getThread(app, chatType, sender, bnID, guid)
+        local ok, d = pcall(makeItem, chatType, msg, sender, lineID, guid, mine)
+        if not ok then d = { msg = msg, time = date("%H:%M"), mine = mine, preview = msg } end
+        if app.log and not d.note then -- a log (Notifications) prints one coloured line, name first, as the game's chat does
+            d.msg, d.who, d.note = (d.who and (d.who .. ": ") or (mine and "You: " or "")) .. d.msg, nil, true
+            local c = ChatTypeInfo and ChatTypeInfo[chatType]
+            if c then d.r, d.g, d.b = c.r, c.g, c.b end
+        end
+        if not mine and not d.quiet and #words > 0 then
+            local okM, hit = pcall(hasMention, msg, words)
+            d.hl = okM and hit or nil
+        end
+        if t then
+            t.saved.t = time()
+            local okP, p = pcall(plain, d.msg)
+            t.saved.preview = okP and ((mine and "You: " or "") .. p) or ""
+        end
+        deliver(app, d, t)
+        if t and current == app then refreshConvs(app) end
     end
-    if t then
-        t.saved.t = time()
-        local okP, p = pcall(plain, d.msg)
-        t.saved.preview = okP and ((mine and "You: " or "") .. p) or ""
-    end
-    deliver(app, d, t)
-    if t and current == app then refreshConvs(app) end
 end
 
 ---------------------------------------------------------------- hide the game's chat
@@ -1190,8 +1249,8 @@ local function retarget(text)
         app.channel = id
         return app, rest
     elseif t and t.chat then
-        local app = apps[routeOf(t.chat) or ""]
-        if not app then return end -- that chat type is switched off
+        local app = apps[ROUTE[t.chat] or ""] -- sending to a chat goes through its own app, wherever its messages show
+        if not app then return end
         app.sendAs = SEND_AS[t.chat] and t.chat or nil
         return app, rest
     elseif t and t.whisper then
@@ -2373,7 +2432,7 @@ local function buildSettings()
     buildIconPicker()
     local acc = section(content, wall, "Accent color", select(2, swatchSize(#ACCENTS)))
     swatches(acc, ACCENTS, "accent")
-    local alerts = section(content, acc, "Alerts", ROW * 5 + 56)
+    local alerts = section(content, acc, "Alerts", ROW * 7 + 56)
     local sr = row(alerts, 0, "Buzz sound")
     local sv = valueText(sr)
     local function showSound()
@@ -2431,6 +2490,15 @@ local function buildSettings()
     end)
     hb:SetScript("OnEnterPressed", hb.ClearFocus)
     hb:SetScript("OnEscapePressed", hb.ClearFocus)
+    local sr2 = row(alerts, ROW * 5 + 56, "Block gold sellers", true)
+    switch(sr2, function() return DB.spamFilter end, function(v) DB.spamFilter = v end):SetPoint("RIGHT", -12, 0)
+    local br = row(alerts, ROW * 6 + 56, "Blocked messages", true)
+    local bv = valueText(br)
+    br:HookScript("OnShow", function() bv:SetText(#(DB.spamLog or {}) .. "  >") end)
+    br:SetScript("OnClick", function()
+        local log = DB.spamLog or {}
+        showPopup(#log > 0 and table.concat(log, "\n") or "Nothing blocked yet.", true, true)
+    end)
 
     local others = section(content, alerts, "Other chat addons", ROW)
     local orow = row(others, 0, "Turn off")
@@ -2506,7 +2574,7 @@ local function buildDetail()
         sw:SetPoint("RIGHT", -12, 0)
         detailSwitches[i] = sw
     end
-    -- Message types: a switch per type; one type goes to one app, so switching it on here takes it from the app that had it.
+    -- Message types: the same switch list in every app but Messages; a type shows in every app it is on in.
     local tsec = section(content, sec, "Message types", ROW)
     local tnote = text(tsec, labelFont)
     tnote:SetTextColor(0.56, 0.56, 0.58)
@@ -2520,21 +2588,17 @@ local function buildDetail()
     local typeRows = {}
     pages.detailTypes = function(app)
         local list = {}
-        if not (app.readonly or app.threads) then
-            for _, m in ipairs(MSGTYPES) do
-                if m[3] or ROUTE[m[1]] == app.key then list[#list + 1] = m end
-            end
-        end
+        if not app.threads then list = MSGTYPES end
         for i, m in ipairs(list) do
             local r = typeRows[i]
             if not r then
                 r = row(tsec, (i - 1) * ROW, "", i > 1)
                 r.sw = switch(r, function()
-                    return detailApp and r.type and routeOf(r.type) == detailApp.key or false
+                    return detailApp and r.type and isOn(r.type, detailApp.key) or false
                 end, function(v)
-                    if v then DB.routes[r.type] = detailApp.key
-                    else DB.routes[r.type] = ROUTE[r.type] and false or nil end -- a built-in off is "nowhere"; a new one falls back to Notifications
-                    for _, o in ipairs(typeRows) do o.sw:Refresh() end
+                    if not (detailApp and r.type) then return end
+                    DB.on[r.type] = DB.on[r.type] or {}
+                    DB.on[r.type][detailApp.key] = v
                 end)
                 r.sw:SetPoint("RIGHT", -12, 0)
                 typeRows[i] = r
@@ -2546,7 +2610,7 @@ local function buildDetail()
         end
         for i = #list + 1, #typeRows do typeRows[i]:Hide() end
         -- No switches: say where the app's messages come from instead.
-        tnote:SetText(#list == 0 and (app.threads and "Whispers always go here." or "Anything not sent to an app goes here.") or "")
+        tnote:SetText(#list == 0 and "Whispers always go here." or "")
         local h = math.max(#list, 1) * ROW
         tsec:SetHeight(h)
         content:SetHeight(14 + ROW * 3 + 36 + h + 70)
@@ -2875,10 +2939,10 @@ local function buildPhone()
         if current then clearChat(current) end
         pop:Hide()
     end)
-    function showPopup(txt, big)
+    function showPopup(txt, big, noClear)
         clr.armed = nil
         clrt:SetText("Clear chat")
-        clr:SetShown(big and current ~= nil)
+        clr:SetShown(big and current ~= nil and not noClear)
         tip:ClearAllPoints()
         if big then tip:SetPoint("BOTTOMLEFT", 12, 9) else tip:SetPoint("BOTTOM", 0, 9) end
         tip:SetText(big and "Ctrl+C to copy" or "Ctrl+C to copy, Esc to close")
@@ -2913,7 +2977,15 @@ events:SetScript("OnEvent", function(self, event, ...)
     DB = PhoneChatDB
     for k, v in pairs(DEFAULTS) do if DB[k] == nil then DB[k] = v end end
     DB.apps = DB.apps or {}
-    DB.routes = DB.routes or {}
+    DB.on = DB.on or {}
+    -- 0.1.6 kept one app per type (DB.routes: type -> app key, false = nowhere); now each type has a set of apps.
+    for chatType, to in pairs(DB.routes or {}) do
+        local was = ROUTE[chatType] or "Notifications"
+        DB.on[chatType] = DB.on[chatType] or {}
+        DB.on[chatType][was] = (to == was)
+        if to then DB.on[chatType][to] = true end
+    end
+    DB.routes = nil
     MODEL = MODELS[1]
     for _, m in ipairs(MODELS) do if m.key == DB.model then MODEL = m end end
     W, H, SW, SH, SR = MODEL.w, MODEL.h, MODEL.sw, MODEL.sh, MODEL.sr or 32
@@ -2979,8 +3051,8 @@ events:SetScript("OnEvent", function(self, event, ...)
     -- goes to Notifications. This client's AddMessage is (text, r, g, b, id, accessID,
     -- typeID, event, eventArgs); the chat type id doesn't match ChatTypeInfo here, the event does.
     hooksecurefunc(DEFAULT_CHAT_FRAME, "AddMessage", function(_, msg, r, g, b, _, _, _, ev)
-        -- Built-in types stay out of Notifications even when switched off; the new ones only once an app has them.
-        if type(ev) == "string" and (ROUTE[ev:sub(10)] or DB.routes[ev:sub(10)]) then return end
+        -- Chat types with an app or a switch reach the phone through onChat, only where they are on.
+        if type(ev) == "string" and (ROUTE[ev:sub(10)] or MSGTYPES[ev:sub(10)]) then return end
         deliver(apps.Notifications, { msg = msg, r = r, g = g, b = b, preview = msg, note = true, time = date("%H:%M") })
     end)
 

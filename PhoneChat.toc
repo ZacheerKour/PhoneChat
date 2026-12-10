@@ -1,7 +1,7 @@
 ## Interface: 16001
 ## Title: PhoneChat
 ## Notes: Hides the chat windows and puts chat on a phone that buzzes when messages arrive. /phone to open.
-## Version: 0.1.6
+## Version: 0.1.7
 ## X-Curse-Project-ID: 1863701
 ## SavedVariables: PhoneChatDB
 ## SavedVariablesPerCharacter: PhoneChatHistory

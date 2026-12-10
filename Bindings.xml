@@ -1,3 +1,4 @@
 <Bindings>
 	<Binding name="PHONECHAT_TOGGLE" header="PHONECHAT" category="ADDONS">PhoneChat_Toggle()</Binding>
+	<Binding name="PHONECHAT_POLESTAR" category="ADDONS">PhoneChat_OpenPolestar()</Binding>
 </Bindings>

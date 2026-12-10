@@ -6,6 +6,7 @@
 
 BINDING_HEADER_PHONECHAT = "PhoneChat"
 BINDING_NAME_PHONECHAT_TOGGLE = "Open / close the phone"
+BINDING_NAME_PHONECHAT_POLESTAR = "Open Polestar on the phone"
 
 local Send = (C_ChatInfo and C_ChatInfo.SendChatMessage) or SendChatMessage
 local getLastTell = ChatEdit_GetLastTellTarget or (ChatFrameUtil and ChatFrameUtil.GetLastTellTarget)
@@ -58,7 +59,7 @@ local ACCENTS = {
 -- Buzz sounds; only those this client has are offered.
 local SOUNDS = { { "Whisper", "TELL_MESSAGE" }, { "Ping", "MAP_PING" }, { "Invite", "IG_PLAYER_INVITE" },
     { "Ready check", "READY_CHECK" }, { "Raid warning", "RAID_WARNING" }, { "Click", "IG_MAINMENU_OPTION_CHECKBOX_ON" } }
-local DEFAULTS = { model = "modern", scale = 1, font = 13, wallpaper = 1, accent = 1, sound = 1, preview = 5, locked = false, alertName = true, keywords = "", hideWords = "", spamFilter = true, slide = false, wallPic = "none", wallClassColor = false }
+local DEFAULTS = { model = "modern", scale = 1, font = 13, wallpaper = 1, accent = 1, sound = 1, preview = 5, locked = false, alertName = true, keywords = "", hideWords = "", spamFilter = true, slide = false, lockSize = false, wallPic = "none", wallClassColor = false }
 
 -- dock = position in the home screen dock; the rest go in the grid.
 -- icon = a white glyph in PhoneChat\icons (drawn by tools\make_icons.js) over the app's colour.
@@ -67,6 +68,8 @@ local BUILTIN = {
     { key = "Guild", letter = "G", icon = "banner", color = { 0.35, 0.34, 0.84 }, buzz = true, dock = 2 },
     { key = "Party", letter = "P", icon = "people", color = { 0.04, 0.52, 1.00 }, buzz = true, dock = 3 },
     { key = "Nearby", letter = "N", icon = "pin", color = { 1.00, 0.62, 0.04 } },
+    { key = "Quests", letter = "Q", icon = "quest", color = { 0.98, 0.72, 0.10 }, buzz = true, sound = true, readonly = true, quests = true },
+    { key = "Integrations", letter = "I", icon = "plug", color = { 0.19, 0.67, 0.89 }, readonly = true, integrations = true },
     { key = "Notifications", letter = "!", icon = "bell", color = { 1.00, 0.23, 0.19 }, readonly = true },
     { key = "Settings", letter = "S", icon = "gear", color = { 0.56, 0.56, 0.60 }, settings = true, dock = 4 },
 }
@@ -770,7 +773,7 @@ function openApp(app)
     current = app
     app.frame:Show()
     pages.inputBar:SetShown(not app.readonly and not app.threads)
-    pages.copy:SetShown(not app.threads)
+    pages.copy:SetShown(not app.threads and not app.quests)
     pages.more:SetShown(app.conv and not app.saved.bn and app.saved.name ~= nil and true or false) -- game characters only, not Battle.net
     setTitle()
     if app.threads then refreshConvs(app) else relayout(app) end
@@ -819,14 +822,43 @@ function layoutHome()
         if show then table.insert(app.dock and dock or grid, app) end
     end
     table.sort(dock, function(a, b) return a.dock < b.dock end)
-    local cell = 58
+    local cell, rowH = 58, 74 -- a tile with its label is ~62 high
     local left = (SW - 4 * cell) / 2
-    -- Rows close up on short screens so the grid stays above the dock (84 high, from 20 above the bottom).
-    local rowH = math.min(80, math.floor((SH - 50 - 110) / math.max(1, math.ceil(#grid / 4))))
+    -- Full-size rows above the dock (84 high, from 20 above the bottom); apps that don't fit go on further
+    -- home pages, turned with the mouse wheel or the dots above the dock. State lives on `pages`: the main
+    -- chunk has no locals to spare.
+    local per = 4 * math.max(1, math.floor((SH - 50 - 110) / rowH))
+    local count = math.max(1, math.ceil(#grid / per))
+    pages.homeAt = math.max(1, math.min(pages.homeAt or 1, count))
     for i, app in ipairs(grid) do
+        local k = (i - 1) % per
+        app.tile:SetShown(math.ceil(i / per) == pages.homeAt)
         app.tile:ClearAllPoints()
-        app.tile:SetPoint("TOPLEFT", pages.home, "TOPLEFT", left + ((i - 1) % 4) * cell, -50 - math.floor((i - 1) / 4) * rowH)
+        app.tile:SetPoint("TOPLEFT", pages.home, "TOPLEFT", left + (k % 4) * cell, -50 - math.floor(k / 4) * rowH)
         app.tile.label:Show()
+    end
+    pages.homeDots = pages.homeDots or {}
+    for d = 1, math.max(count, #pages.homeDots) do
+        local dot = pages.homeDots[d]
+        if not dot then
+            dot = CreateFrame("Button", nil, pages.home)
+            dot:SetSize(14, 14)
+            circle(dot, 7, 1, 1, 1):SetPoint("CENTER")
+            dot:SetScript("OnClick", function() pages.homeAt = d layoutHome() end)
+            pages.homeDots[d] = dot
+        end
+        dot:SetShown(count > 1 and d <= count)
+        dot:ClearAllPoints()
+        dot:SetPoint("BOTTOM", pages.dock, "TOP", (d - (count + 1) / 2) * 14, 2)
+        dot:SetAlpha(d == pages.homeAt and 1 or 0.4)
+    end
+    if not pages.homeWheel then
+        pages.homeWheel = true
+        pages.home:EnableMouseWheel(true)
+        pages.home:SetScript("OnMouseWheel", function(_, delta)
+            pages.homeAt = (pages.homeAt or 1) - delta
+            layoutHome()
+        end)
     end
     local gap = (pages.dock:GetWidth() - #dock * 48) / (#dock + 1)
     for i, app in ipairs(dock) do
@@ -866,7 +898,7 @@ end
 
 local function newApp(def)
     local app = { key = def.key, letter = def.letter, icon = def.icon, color = def.color, buzz = def.buzz, sound = def.sound,
-        readonly = def.readonly, settings = def.settings, dock = def.dock, isChannel = def.isChannel, unread = 0,
+        readonly = def.readonly, quests = def.quests or def.integrations, integrations = def.integrations, settings = def.settings, dock = def.dock, isChannel = def.isChannel, unread = 0,
         threads = def.threads and {} or nil }
     if not app.settings then
         newList(app)
@@ -938,7 +970,7 @@ local function buzz(app, d, t)
     buzzBtn.screen.rr:Gradient(shade(app.color, 1.2), app.color)
     if dimTimer then dimTimer:Cancel() end
     dimTimer = C_Timer.NewTimer(2.5, idleScreen)
-    if cfg(app).sound or d.hl then playSound() end
+    if cfg(app).sound or d.hl then if d.snd then PlaySound(d.snd) else playSound() end end
     showToast(app, d, t)
 end
 
@@ -1151,7 +1183,7 @@ local function onChat(event, ...)
     local targets = { apps[route or ""] }
     if MSGTYPES[chatType] then
         targets = {}
-        for _, a in ipairs(order) do if not a.threads and isOn(chatType, a.key) then targets[#targets + 1] = a end end
+        for _, a in ipairs(order) do if not a.threads and not a.quests and isOn(chatType, a.key) then targets[#targets + 1] = a end end
     end
     if #targets == 0 and route ~= "channel" then return end -- switched off everywhere, or no such app
     local okMine, mine = pcall(function() return chatType:find("INFORM$") ~= nil or guid == UnitGUID("player") end)
@@ -1468,7 +1500,14 @@ local function applyFont()
     end
 end
 
-local function applyScale() phone:SetScale(DB.scale) end
+-- Text and 3D models keep the size they were drawn at, so a new size redraws them: every font, every chat's
+-- layout, and the wallpaper portrait.
+local function applyScale()
+    phone:SetScale(DB.scale)
+    for _, f in ipairs({ smallFont, labelFont, titleFont, iconFont, iconSmallFont }) do f:SetFont(f:GetFont()) end
+    applyFont()
+    refreshWallPic()
+end
 
 ---------------------------------------------------------------- widgets
 
@@ -1578,6 +1617,13 @@ local function slider(sec, y, label, minV, maxV, step, key, fmt, apply, onReleas
     s:SetValue(DB[key])
     show(DB[key])
     s.ready = true
+    -- The value can change elsewhere (the phone's resize handles), so read it again whenever the page shows.
+    holder:SetScript("OnShow", function()
+        s.ready = false
+        s:SetValue(DB[key])
+        show(DB[key])
+        s.ready = true
+    end)
     themed[#themed + 1] = function() fill:SetColorTexture(unpack(accent())) end
     return s
 end
@@ -2388,16 +2434,21 @@ local function buildSettings()
         end)
     end
     local appsSec = section(content, phoneSec, "Apps", ROW)
-    local displayH = 112 + ROW + 30
+    local displayH = 112 + ROW * 2 + 30
     local display = section(content, appsSec, "Display", displayH)
     slider(display, 0, "Phone size", 0.7, 1.4, 0.05, "scale",
         function(v) return math.floor(v * 100 + 0.5) .. "%" end, applyScale, true)
-    slider(display, 56, "Text size", 10, 18, 1, "font", function(v) return v end, applyFont)
-    local slr = row(display, 112, "Slide in when opened", true)
+    local lsr = row(display, 56, "Lock phone size", true)
+    switch(lsr, function() return DB.lockSize end, function(v)
+        DB.lockSize = v
+        if pages.applySizeLock then pages.applySizeLock() end -- the resize handles, made at login
+    end):SetPoint("RIGHT", -12, 0)
+    slider(display, 56 + ROW, "Text size", 10, 18, 1, "font", function(v) return v end, applyFont)
+    local slr = row(display, 112 + ROW, "Slide in when opened", true)
     switch(slr, function() return DB.slide end, function(v) DB.slide = v end):SetPoint("RIGHT", -12, 0)
     local slideNote = text(display, smallFont)
     slideNote:SetTextColor(0.56, 0.56, 0.58)
-    slideNote:SetPoint("TOPLEFT", 14, -(112 + ROW))
+    slideNote:SetPoint("TOPLEFT", 14, -(112 + ROW * 2))
     slideNote:SetWidth(SW - 52)
     slideNote:SetJustifyH("LEFT")
     slideNote:SetText("Warning: the slide freezes the game for about 80-100 ms each time the phone opens.")
@@ -2531,7 +2582,7 @@ local function buildSettings()
         end
         for i = n + 1, #appRows do appRows[i]:Hide() end
         appsSec:SetHeight(math.max(n, 1) * ROW)
-        local total = 10 + 7 * 36 + ROW + n * ROW + displayH + wallH + select(2, swatchSize(#ACCENTS)) + (ROW * 5 + 56) + ROW + 20
+        local total = 10 + 7 * 36 + ROW + n * ROW + displayH + wallH + select(2, swatchSize(#ACCENTS)) + (ROW * 7 + 56) + ROW + 20 -- Alerts: keep in step with its section
         content:SetHeight(total)
         maxScroll = math.max(0, total - sf:GetHeight())
     end)
@@ -2568,7 +2619,10 @@ local function buildDetail()
         end, function(v)
             if invert then v = not v end
             cfg(detailApp)[key] = v
-            if key == "hidden" then layoutHome() end
+            if key == "hidden" then
+                layoutHome()
+                if detailApp.retrack then detailApp.retrack() end
+            end
             refreshBadges()
         end)
         sw:SetPoint("RIGHT", -12, 0)
@@ -2588,7 +2642,7 @@ local function buildDetail()
     local typeRows = {}
     pages.detailTypes = function(app)
         local list = {}
-        if not app.threads then list = MSGTYPES end
+        if not app.threads and not app.quests then list = MSGTYPES end
         for i, m in ipairs(list) do
             local r = typeRows[i]
             if not r then
@@ -2610,7 +2664,9 @@ local function buildDetail()
         end
         for i = #list + 1, #typeRows do typeRows[i]:Hide() end
         -- No switches: say where the app's messages come from instead.
-        tnote:SetText(#list == 0 and "Whispers always go here." or "")
+        tnote:SetText(app.integrations and "Shows other addons: Polestar's guide, Questie's turn-in NPCs."
+            or app.quests and "Fills itself from your quest log."
+            or #list == 0 and "Whispers always go here." or "")
         local h = math.max(#list, 1) * ROW
         tsec:SetHeight(h)
         content:SetHeight(14 + ROW * 3 + 36 + h + 70)
@@ -2703,7 +2759,7 @@ local function buildPhone()
 
     -- Chat page: header, the app's message list, and a reply bar.
     pages.chatTitle = header(pages.chat, "", "Back", function()
-        if current and current.conv then openApp(current.parent) else goHome() end
+        if current and current.parent then openApp(current.parent) else goHome() end
     end)
     local cp = CreateFrame("Button", nil, pages.chat)
     cp:SetSize(34, 24)
@@ -2961,6 +3017,401 @@ local function buildPhone()
     C_Timer.NewTicker(10, function() if phone:IsShown() then updateStatus() end end)
 end
 
+---------------------------------------------------------------- quests
+
+-- The Quests app: the quest log on the phone, in place of the game's objective tracker on the side of the screen.
+-- Built inside a function: the main chunk is at Lua's 200-local limit, and a do-block's locals still count
+-- against it while the block runs; a function's locals count only against that function.
+local startQuests = (function()
+    local QL = C_QuestLog
+    local GREY, GREEN, GOLD = "|cff8e8e93", "|cff34c759", "|cffffd200"
+    local TICK = "|TInterface\\RaidFrame\\ReadyCheck-Ready:12:12|t "
+    local STAR = "|TInterface\\AddOns\\Polestar\\Media\\UI\\logo:13:13|t "
+    local last -- questID -> { done = bool, n = { numFulfilled by objective } }; nil until the first scan
+    local shown, pending, hid
+    local hooked = {} -- tracker frames given the OnShow hook
+    local watcher = CreateFrame("Frame")
+
+    local function kit(name, fallback) return SOUNDKIT and (SOUNDKIT[name] or SOUNDKIT[fallback]) end
+
+    -- Hides the quest trackers on the side of the screen (the game's, and DaylightUI_Quests' which replaces it)
+    -- while the Quests app is on the Home Screen; gives them back when it isn't. Never in combat: DaylightUI's
+    -- holds secure item buttons, and it only shows itself out of combat anyway.
+    local function track()
+        local app = apps.Quests
+        if not app or InCombatLockdown() then return end -- PLAYER_REGEN_ENABLED tries again
+        local want = not cfg(app).hidden
+        for _, f in ipairs({ ObjectiveTrackerFrame, DaylightUIQuestTracker }) do
+            if f and f.Hide and not hooked[f] then
+                hooked[f] = true
+                f:HookScript("OnShow", function(self) if hid and not InCombatLockdown() then self:Hide() end end)
+            end
+            if f and f.Hide then
+                if want then f:Hide()
+                elseif hid then
+                    if f.Update then f:Update() else f:Show() end
+                end
+            end
+        end
+        hid = want
+    end
+
+    -- A page that reads top-down: the app's own log frame fills from the bottom, like a chat.
+    local function buildView(app)
+        local log = app.log
+        local sf = CreateFrame("ScrollFrame", nil, log:GetParent())
+        sf:SetAllPoints(log)
+        local body = CreateFrame("Frame", nil, sf)
+        body:SetSize(log:GetWidth(), 1)
+        sf:SetScrollChild(body)
+        local fs = body:CreateFontString(nil, "OVERLAY")
+        fs:SetFontObject(log:GetFontObject())
+        fs:SetPoint("TOPLEFT")
+        fs:SetWidth(log:GetWidth())
+        fs:SetJustifyH("LEFT")
+        fs:SetJustifyV("TOP")
+        fs:SetSpacing(2)
+        sf:EnableMouseWheel(true)
+        sf:SetScript("OnMouseWheel", function(self, d)
+            local max = math.max(0, fs:GetStringHeight() - self:GetHeight())
+            self:SetVerticalScroll(math.min(max, math.max(0, self:GetVerticalScroll() - d * 40)))
+        end)
+        sf:Hide()
+        log:Hide()
+        app.frame, app.log, app.view, app.body = sf, nil, fs, body
+    end
+
+    -- The quests of the step Polestar's guide is on (Polestar/Quests/Tracker.lua); false without Polestar.
+    local function guideQuest(id)
+        local ok, yes = pcall(function() return Polestar.QuestDB.IsGuideQuest(id) end)
+        return ok and yes == true
+    end
+
+    -- Who takes the quest in, from Questie's database: "Name (Zone)", or nil when Questie isn't ready or doesn't know.
+    local function turnIn(id)
+        local ok, res = pcall(function()
+            if not (Questie and Questie.started and QuestieLoader) then return end
+            local DB = QuestieLoader:ImportModule("QuestieDB")
+            local by = DB.QueryQuestSingle(id, "finishedBy")
+            local npc = by and by[1] and by[1][1]
+            local name = npc and DB.QueryNPCSingle(npc, "name")
+            if not name then return end
+            local zone = DB.QueryNPCSingle(npc, "zoneID")
+            if not zone or zone <= 0 then zone = next(DB.QueryNPCSingle(npc, "spawns") or {}) end
+            local z = zone and QuestieLoader:ImportModule("ZoneDB").GetZoneName(zone)
+            return name .. (z and (" (" .. z .. ")") or "")
+        end)
+        return ok and res or nil
+    end
+
+    local function titleColor(level)
+        local c = level and GetQuestDifficultyColor and GetQuestDifficultyColor(level)
+        return c and ("|cff%02x%02x%02x"):format(c.r * 255, c.g * 255, c.b * 255) or GOLD
+    end
+
+    local function alert(app, msg, snd)
+        if phone:IsShown() and page == "chat" and current == app then
+            if cfg(app).sound and snd then PlaySound(snd) end
+            return
+        end
+        app.unread = app.unread + 1
+        if cfg(app).buzz then buzz(app, { msg = msg, preview = msg, snd = snd })
+        elseif cfg(app).sound and snd then PlaySound(snd) end
+        refreshBadges()
+    end
+
+    local function scan()
+        pending = false
+        local app = apps.Quests
+        if not (app and app.view and QL and QL.GetNumQuestLogEntries and QL.GetInfo) then return end
+        local otf, dui = ObjectiveTrackerFrame, DaylightUIQuestTracker
+        if (otf and not hooked[otf]) or (dui and not hooked[dui]) then track() end -- trackers built after login
+        local now, quests, header = {}, {}, nil
+        local done, progress -- this scan's alerts: a quest now ready, an objective that moved
+        for i = 1, QL.GetNumQuestLogEntries() or 0 do
+            local info = QL.GetInfo(i)
+            if info and info.isHeader then header = info.title
+            elseif info and info.questID and info.questID > 0 and not info.isHidden then
+                local id = info.questID
+                local objs = QL.GetQuestObjectives and QL.GetQuestObjectives(id) or {}
+                -- Ready as Polestar reads it (Core/Compat.lua): the client says complete and no count is short.
+                local ready = (QL.IsComplete and QL.IsComplete(id)) or (QL.ReadyForTurnIn and QL.ReadyForTurnIn(id)) or false
+                local q = { n = {} }
+                for k, o in ipairs(objs) do
+                    q.n[k] = o.numFulfilled or 0
+                    if not o.finished and (o.numRequired or 0) > 0 and (o.numFulfilled or 0) < o.numRequired then ready = false end
+                end
+                q.done = ready and true or false
+                now[id] = q
+                local was = last and last[id]
+                if was then
+                    if q.done and not was.done then done = (info.title or "?") .. ": ready to turn in"
+                    elseif not q.done then
+                        for k, o in ipairs(objs) do
+                            if (o.numFulfilled or 0) > (was.n[k] or 0) then progress = (info.title or "?") .. ": " .. (o.text or "") end
+                        end
+                    end
+                end
+                quests[#quests + 1] = { id = id, title = info.title, level = info.level, header = header, objs = objs, done = q.done, guide = guideQuest(id) }
+            end
+        end
+        last = now
+
+        -- The log: the guide step's quests first, then the rest under their zone headers.
+        local lines, lastHeader = {}, nil
+        local function add(q)
+            lines[#lines + 1] = (q.guide and STAR or "") .. titleColor(q.level) .. (q.level and q.level > 0 and ("[" .. q.level .. "] ") or "") .. (q.title or "?") .. "|r"
+            if q.done then
+                lines[#lines + 1] = "   " .. GREEN .. "Ready to turn in|r"
+                local npc = turnIn(q.id)
+                if npc then lines[#lines + 1] = "   " .. GREY .. "Turn in to " .. npc .. "|r" end
+            else
+                for _, o in ipairs(q.objs) do
+                    local finished = o.finished or ((o.numRequired or 0) > 0 and (o.numFulfilled or 0) >= o.numRequired)
+                    lines[#lines + 1] = "   " .. (finished and (TICK .. GREY .. (o.text or "") .. "|r") or (o.text or ""))
+                end
+            end
+        end
+        local guided = false
+        for _, q in ipairs(quests) do if q.guide then guided = true add(q) end end
+        if guided then lines[#lines + 1] = " " end
+        for _, q in ipairs(quests) do
+            if not q.guide then
+                if q.header and q.header ~= lastHeader then
+                    lastHeader = q.header
+                    lines[#lines + 1] = GREY .. q.header:upper() .. "|r"
+                end
+                add(q)
+            end
+        end
+        if #quests == 0 then lines[1] = GREY .. "No quests. A quest you pick up shows here.|r" end
+        local text = table.concat(lines, "\n")
+        if text ~= shown then
+            shown = text
+            app.view:SetText(text)
+            app.body:SetHeight(app.view:GetStringHeight() + 4)
+        end
+
+        if done then alert(app, done, kit("IG_QUEST_LIST_COMPLETE", "READY_CHECK"))
+        elseif progress then alert(app, progress, kit("IG_QUEST_LIST_SELECT", "MAP_PING")) end
+    end
+
+    local function soon()
+        if pending then return end
+        pending = true
+        C_Timer.After(0.2, scan) -- quest events come in bursts; one scan per burst
+    end
+
+    return function()
+        if not (apps.Quests and apps.Quests.log) then return end
+        buildView(apps.Quests)
+        apps.Quests.retrack = track
+        for _, ev in ipairs({ "QUEST_LOG_UPDATE", "QUEST_WATCH_UPDATE", "UNIT_QUEST_LOG_CHANGED", "QUEST_ACCEPTED", "QUEST_REMOVED", "QUEST_TURNED_IN", "PLAYER_REGEN_ENABLED" }) do
+            pcall(watcher.RegisterEvent, watcher, ev)
+        end
+        watcher:SetScript("OnEvent", function(_, ev) if ev == "PLAYER_REGEN_ENABLED" then track() else soon() end end)
+        for _, m in ipairs({ "STEP_CHANGED", "GUIDE_CHANGED" }) do pcall(function() Polestar.On(m, soon) end) end
+        track()
+        soon()
+    end
+end)()
+
+---------------------------------------------------------------- integrations
+
+-- The Integrations app: other addons on the phone. Polestar's guide step with Prev / Next / Skip, in place of its
+-- own window (Questie's turn-in NPCs show in Quests). Built inside a function, like startQuests, for the local limit.
+local startIntegrations = (function()
+    local GREY, GOLD = "|cff8e8e93", "|cffffd200"
+    local integ, ps, pending, hid, hooked
+    local rows = {}
+    local watcher = CreateFrame("Frame")
+
+    -- A page that reads top-down; the text starts `top` down, under any buttons.
+    local function buildView(app, top)
+        local log = app.log
+        local sf = CreateFrame("ScrollFrame", nil, log:GetParent())
+        sf:SetAllPoints(log)
+        local body = CreateFrame("Frame", nil, sf)
+        body:SetSize(log:GetWidth(), 1)
+        sf:SetScrollChild(body)
+        local fs = body:CreateFontString(nil, "OVERLAY")
+        fs:SetFontObject(log:GetFontObject())
+        fs:SetPoint("TOPLEFT", 0, -top)
+        fs:SetWidth(log:GetWidth())
+        fs:SetJustifyH("LEFT")
+        fs:SetJustifyV("TOP")
+        fs:SetSpacing(2)
+        sf:EnableMouseWheel(true)
+        sf:SetScript("OnMouseWheel", function(self, d)
+            local max = math.max(0, body:GetHeight() - self:GetHeight())
+            self:SetVerticalScroll(math.min(max, math.max(0, self:GetVerticalScroll() - d * 40)))
+        end)
+        sf:Hide()
+        log:Hide()
+        app.frame, app.log, app.view, app.body = sf, nil, fs, body
+    end
+
+    -- Polestar's guide window: hidden (not closed: its own saved setting stays) while the app is on the Home Screen,
+    -- and given back through the window's own visibility rules when it isn't. Never in combat.
+    local function track()
+        local F = rawget(_G, "PolestarGuideFrame")
+        if not (integ and F and F.Hide) or InCombatLockdown() then return end -- PLAYER_REGEN_ENABLED tries again
+        if not hooked then
+            hooked = true
+            F:HookScript("OnShow", function(self) if hid and not InCombatLockdown() then self:Hide() end end)
+        end
+        local want, was = not cfg(integ).hidden, hid
+        hid = want
+        if want then pcall(F.Hide, F)
+        elseif was then
+            pcall(function()
+                local GF = Polestar.UI.GuideFrame
+                if GF and GF.ApplyVisibility then GF.ApplyVisibility() elseif Polestar.Get("ui.shown") then F:Show() end
+            end)
+        end
+    end
+
+    local function guideName()
+        local ok, name = pcall(function() local g = Polestar.Engine.GetGuide() return g and (g.title or g.id) end)
+        return ok and name or nil
+    end
+
+    local function refreshRows()
+        if not rows[1] then return end
+        rows[1].sub:SetText(not (Polestar and Polestar.Engine) and "not loaded" or guideName() or "no guide open")
+        rows[2].sub:SetText(not Questie and "not loaded" or Questie.started and "Turn-in NPCs in Quests" or "loading")
+    end
+
+    -- The step the guide is on, as its window shows it.
+    local function refreshPolestar()
+        if not (ps and ps.view) then return end
+        local lines = {}
+        local ok = pcall(function()
+            local E, UI = Polestar.Engine, Polestar.UI
+            local g, i = E.GetGuide(), E.GetStepIndex()
+            if not g then lines[1] = GREY .. "No guide open.|r" return end
+            lines[1] = GOLD .. (g.title or g.id) .. "|r"
+            if not i then lines[2] = GREY .. "No open step.|r" return end
+            lines[2] = GREY .. "Step " .. (E.StepNumber(i) or i) .. " / " .. (E.StepTotal() or 0) .. "|r"
+            local view = E.GetStepView(i)
+            if view then
+                lines[#lines + 1] = (view.title or "")
+                for _, goal in ipairs(view.goals or {}) do
+                    if not goal.folded then lines[#lines + 1] = "   " .. UI.GoalLine(goal) end
+                end
+            end
+            local here = E.GetWhileHereList()
+            if here and here[1] then
+                lines[#lines + 1] = " "
+                lines[#lines + 1] = GREY .. "WHILE YOU'RE HERE|r"
+                for _, v in ipairs(here) do
+                    lines[#lines + 1] = "   " .. (v.here ~= "work" and UI.HereText(v) or UI.GoalLine(v, nil, true)) .. "  " .. GREY .. UI.HereStep(v) .. "|r"
+                end
+            end
+        end)
+        if not ok then -- keep what was read; Polestar's internals may have changed under us
+            lines[#lines + 1] = GREY .. (#lines == 0 and "Polestar is not loaded." or "(Polestar sent less than usual.)") .. "|r"
+        end
+        ps.view:SetText(table.concat(lines, "\n"))
+        ps.body:SetHeight(ps.view:GetStringHeight() + 48)
+    end
+
+    local function soon()
+        if pending then return end
+        pending = true
+        C_Timer.After(0.2, function() -- guide and quest events come in bursts
+            pending = false
+            if not hooked then track() end -- the guide window is built after login
+            if ps and ps.frame:IsShown() then refreshPolestar() end
+        end)
+    end
+
+    local function press(b)
+        b:SetScript("OnMouseDown", function() b:SetAlpha(0.6) end)
+        b:SetScript("OnMouseUp", function() b:SetAlpha(1) end)
+    end
+
+    local function guideCall(fn)
+        return function()
+            pcall(fn)
+            soon()
+        end
+    end
+
+    -- Open Polestar's page, or close the phone when it is already there (the key binding).
+    function PhoneChat_OpenPolestar()
+        if not ps then return end
+        if phone:IsShown() and page == "chat" and current == ps then return phone:Hide() end
+        openApp(ps)
+        phone:Show()
+    end
+
+    return function()
+        integ = apps.Integrations
+        if not (integ and integ.log) then return end
+        buildView(integ, 0)
+        integ.retrack = track
+        ps = { key = "Polestar", letter = "P", icon = integ.icon, color = integ.color, parent = integ, readonly = true, quests = true, unread = 0 }
+        newList(ps)
+        buildView(ps, 40)
+
+        for i, def in ipairs({ { "Polestar", function() openApp(ps) end }, { "Questie" } }) do
+            local b = CreateFrame("Button", nil, integ.body)
+            b:SetSize(LIST_W, 50)
+            b:SetPoint("TOPLEFT", 0, -(i - 1) * 58)
+            roundRect(b, 12):Color(0.11, 0.11, 0.12)
+            local t = text(b, labelFont)
+            t:SetPoint("TOPLEFT", 12, -9)
+            t:SetTextColor(1, 1, 1)
+            t:SetText(def[1])
+            b.sub = text(b, smallFont)
+            b.sub:SetPoint("TOPLEFT", 12, -29)
+            b.sub:SetTextColor(0.56, 0.56, 0.58)
+            if def[2] then
+                local go = text(b, labelFont)
+                go:SetPoint("RIGHT", -12, 0)
+                go:SetText(">")
+                b:SetScript("OnClick", def[2])
+                press(b)
+            end
+            rows[i] = b
+        end
+        integ.body:SetHeight(116)
+        integ.frame:SetScript("OnShow", refreshRows)
+
+        local w = math.floor((LIST_W - 12) / 3)
+        local acts = {
+            { "Prev", function() Polestar.Engine.Prev() end },
+            { "Next", function() Polestar.Engine.Next() end },
+            -- The window's own Skip, which asks first before a grind that leaves the player behind.
+            { "Skip", function()
+                local GF = Polestar.UI.GuideFrame
+                if GF and GF.SkipStep then GF.SkipStep() else Polestar.Engine.Skip() end
+            end },
+        }
+        for k, a in ipairs(acts) do
+            local b = CreateFrame("Button", nil, ps.body)
+            b:SetSize(w, 30)
+            b:SetPoint("TOPLEFT", (k - 1) * (w + 6), 0)
+            roundRect(b, 10):Color(0.11, 0.11, 0.12)
+            local t = text(b, labelFont)
+            t:SetPoint("CENTER")
+            t:SetText(a[1])
+            b:SetScript("OnClick", guideCall(a[2]))
+            press(b)
+        end
+        ps.frame:SetScript("OnShow", refreshPolestar)
+
+        for _, ev in ipairs({ "QUEST_LOG_UPDATE", "QUEST_WATCH_UPDATE", "UNIT_QUEST_LOG_CHANGED", "QUEST_ACCEPTED", "QUEST_REMOVED", "QUEST_TURNED_IN", "PLAYER_REGEN_ENABLED" }) do
+            pcall(watcher.RegisterEvent, watcher, ev)
+        end
+        watcher:SetScript("OnEvent", function(_, ev) if ev == "PLAYER_REGEN_ENABLED" then track() else soon() end end)
+        for _, m in ipairs({ "STEP_CHANGED", "STEP_UPDATED", "GUIDE_CHANGED" }) do pcall(function() Polestar.On(m, soon) end) end
+        track()
+        soon()
+    end
+end)()
+
 ---------------------------------------------------------------- start
 
 local events = CreateFrame("Frame")
@@ -3037,7 +3488,106 @@ events:SetScript("OnEvent", function(self, event, ...)
         if i > KEEP_CONVS then HIST.convs[id] = nil else threadFor(apps.Messages, id, HIST.convs[id]) end
     end
     applyTheme()
-    applyScale()
+    phone:SetScale(DB.scale) -- nothing drawn yet, so no redraw
+    -- Resize handles on the phone's free sides (it hangs from its bottom-right corner, at the phone button).
+    -- Dragging shows an outline; the size is applied once, on release: rescaling the phone walks all its regions.
+    -- An inline function: neither the main chunk nor this handler has locals to spare.
+    ;(function()
+        local MINS, MAXS = 0.7, 1.4 -- the Phone size slider's range
+        local ghost = CreateFrame("Frame", nil, UIParent)
+        ghost:SetFrameStrata("TOOLTIP")
+        ghost:Hide()
+        for _, e in ipairs({ { "TOPLEFT", "TOPRIGHT", 0, 2 }, { "BOTTOMLEFT", "BOTTOMRIGHT", 0, 2 }, { "TOPLEFT", "BOTTOMLEFT", 2, 0 }, { "TOPRIGHT", "BOTTOMRIGHT", 2, 0 } }) do
+            local t = ghost:CreateTexture(nil, "OVERLAY")
+            t:SetColorTexture(1, 1, 1, 0.9)
+            t:SetPoint(e[1])
+            t:SetPoint(e[2])
+            if e[3] > 0 then t:SetWidth(e[3]) else t:SetHeight(e[4]) end
+        end
+        local target
+        local grips = {}
+        local function sizeFor(edge)
+            local x, y = GetCursorPosition()
+            local pe = phone:GetEffectiveScale()
+            local right, bottom = phone:GetRight() * pe, phone:GetBottom() * pe
+            local byW, byH = (right - x) / W, (y - bottom) / H
+            local eff = edge == "left" and byW or edge == "top" and byH or math.max(byW, byH)
+            return math.max(MINS, math.min(MAXS, eff / UIParent:GetEffectiveScale()))
+        end
+        local function grip(edge)
+            local g = CreateFrame("Frame", nil, phone)
+            g:SetFrameLevel(phone:GetFrameLevel() + 200)
+            if edge == "left" then
+                g:SetPoint("TOPLEFT", -4, -24)
+                g:SetPoint("BOTTOMLEFT", -4, 24)
+                g:SetWidth(12)
+            elseif edge == "top" then
+                g:SetPoint("TOPLEFT", 24, 4)
+                g:SetPoint("TOPRIGHT", -24, 4)
+                g:SetHeight(12)
+            else
+                g:SetPoint("TOPLEFT", -4, 4)
+                g:SetSize(24, 24)
+            end
+            local bar = g:CreateTexture(nil, "OVERLAY")
+            bar:SetColorTexture(1, 1, 1, 0.8)
+            if edge == "left" then
+                bar:SetSize(4, 48)
+                bar:SetPoint("CENTER")
+            elseif edge == "top" then
+                bar:SetSize(48, 4)
+                bar:SetPoint("CENTER")
+            else -- an L along the corner, as thin as the edge bars
+                bar:SetSize(14, 4)
+                bar:SetPoint("TOPLEFT", 4, -4)
+                local leg = g:CreateTexture(nil, "OVERLAY")
+                leg:SetColorTexture(1, 1, 1, 0.8)
+                leg:SetSize(4, 10)
+                leg:SetPoint("TOPLEFT", bar, "BOTTOMLEFT")
+                local top = bar
+                bar = { SetAlpha = function(_, a) top:SetAlpha(a) leg:SetAlpha(a) end }
+            end
+            bar:SetAlpha(0.35) -- always faintly there, so the handles can be found
+            g:EnableMouse(true)
+            g:SetScript("OnEnter", function()
+                bar:SetAlpha(1)
+                GameTooltip:SetOwner(g, "ANCHOR_CURSOR")
+                GameTooltip:SetText("Drag to resize the phone")
+                GameTooltip:Show()
+            end)
+            g:SetScript("OnLeave", function() if not g.drag then bar:SetAlpha(0.35) end GameTooltip:Hide() end)
+            g:SetScript("OnMouseDown", function(_, button)
+                if button ~= "LeftButton" then return end
+                g.drag = true
+                ghost:ClearAllPoints()
+                ghost:SetPoint("BOTTOMRIGHT", phone, "BOTTOMRIGHT")
+                ghost:Show()
+                g:SetScript("OnUpdate", function()
+                    target = sizeFor(edge)
+                    local k = target * UIParent:GetEffectiveScale() / ghost:GetEffectiveScale()
+                    ghost:SetSize(W * k, H * k)
+                end)
+            end)
+            g:SetScript("OnMouseUp", function()
+                if not g.drag then return end
+                g.drag = false
+                g:SetScript("OnUpdate", nil)
+                ghost:Hide()
+                bar:SetAlpha(0.35)
+                if target then
+                    DB.scale = math.floor(target * 100 + 0.5) / 100
+                    applyScale()
+                end
+            end)
+            grips[#grips + 1] = g
+        end
+        grip("left")
+        grip("top")
+        grip("corner")
+        -- Settings > Display > Lock phone size: the handles go away entirely.
+        pages.applySizeLock = function() for _, g in ipairs(grips) do g:SetShown(not DB.lockSize) end end
+        pages.applySizeLock()
+    end)()
     showPage("home")
 
     for chatType in pairs(ROUTE) do pcall(self.RegisterEvent, self, "CHAT_MSG_" .. chatType) end
@@ -3055,6 +3605,9 @@ events:SetScript("OnEvent", function(self, event, ...)
         if type(ev) == "string" and (ROUTE[ev:sub(10)] or MSGTYPES[ev:sub(10)]) then return end
         deliver(apps.Notifications, { msg = msg, r = r, g = g, b = b, preview = msg, note = true, time = date("%H:%M") })
     end)
+
+    startQuests()
+    startIntegrations()
 
     local found = rivals()
     if #found > 0 and not DB.ignoreRivals then C_Timer.After(3, function() askRivals(found) end) end
